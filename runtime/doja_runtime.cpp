@@ -1946,35 +1946,131 @@ struct MldAudioEngine {
                static_cast<uint32_t>(p[3]);
     }
 
-    static std::vector<int16_t> decode_adpcm_8k(const uint8_t* data, size_t len) {
-        static const int step_table[49] = {
-            16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
-            50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
-            157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
-            494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552
+    static std::vector<int16_t> decode_g726_4bit(const uint8_t* data, size_t len) {
+        // ITU-T G.726 32kbps (4-bit) ADPCM decoder for NTT DoCoMo MFi adat (format 0x81)
+        struct Float11 {
+            int sign = 0;
+            int exp = 0;
+            int mant = 32;
         };
-        static const int index_table[16] = {
-            -1, -1, -1, -1, 2, 4, 6, 8,
-            -1, -1, -1, -1, 2, 4, 6, 8
+        auto clip = [](int v, int lo, int hi) -> int {
+            return std::max(lo, std::min(hi, v));
         };
+        auto sgn = [](int v) -> int { return v < 0 ? -1 : 1; };
+        auto to_float11 = [](int v) -> Float11 {
+            Float11 f;
+            f.sign = v < 0 ? 1 : 0;
+            if (f.sign) v = -v;
+            if (v == 0) {
+                f.exp = 0;
+                f.mant = 32;
+            } else {
+                int e = 0;
+                int tmp = v;
+                while (tmp > 1) { tmp >>= 1; ++e; }
+                f.exp = e + 1;
+                f.mant = (v << 6) >> f.exp;
+            }
+            return f;
+        };
+        auto fmul = [](const Float11& l, const Float11& r) -> int {
+            int e = l.exp + r.exp;
+            int res = ((l.mant * r.mant) + 0x30) >> 4;
+            res = (e > 19) ? (res << (e - 19)) : (res >> (19 - e));
+            return (l.sign ^ r.sign) ? -res : res;
+        };
+
+        static constexpr int kInvQuant[16] = {
+            -32768, 4, 135, 213, 273, 323, 373, 425,
+            425, 373, 323, 273, 213, 135, 4, -32768
+        };
+        static constexpr int kAdapt[16] = {
+            -12, 18, 41, 64, 112, 198, 355, 1122,
+            1122, 355, 198, 112, 64, 41, 18, -12
+        };
+        static constexpr int kSpeed[16] = {
+            0, 0, 0, 1, 1, 1, 3, 7,
+            7, 3, 1, 1, 1, 0, 0, 0
+        };
+
+        Float11 sr[2] = {};
+        Float11 dq[6] = {};
+        int a[2] = {0, 0};
+        int b[6] = {0, 0, 0, 0, 0, 0};
+        int pk[2] = {1, 1};
+        int ap = 0, yu = 544, yl = 34816, dms = 0, dml = 0, td = 0, se = 0, sez = 0, y = 544;
+
         std::vector<int16_t> out;
         out.reserve(len * 2);
-        int predictor = 0;
-        int step_idx = 0;
         for (size_t i = 0; i < len; ++i) {
             uint8_t byte = data[i];
             for (int nib_idx = 0; nib_idx < 2; ++nib_idx) {
-                uint8_t nib = (nib_idx == 0) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
-                int step = step_table[step_idx];
-                int diff = step >> 3;
-                if (nib & 1) diff += step >> 2;
-                if (nib & 2) diff += step >> 1;
-                if (nib & 4) diff += step;
-                if (nib & 8) predictor -= diff;
-                else predictor += diff;
-                predictor = std::clamp(predictor, -2048, 2047);
-                step_idx = std::clamp(step_idx + index_table[nib], 0, 48);
-                out.push_back(static_cast<int16_t>(predictor * 12));
+                int code = (nib_idx == 0) ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+                int dql = kInvQuant[code] + (y >> 2);
+                int dqv = 0;
+                if (dql >= 0) {
+                    int ex = (dql >> 7) & 15;
+                    int ma = 128 + (dql & 127);
+                    dqv = (ma << ex) >> 7;
+                }
+                int yli = yl >> 15;
+                int ylf = (yl >> 10) & 31;
+                int thr = (yli > 9) ? (31 << 10) : ((32 + ylf) << yli);
+                int tr = (td == 1 && dqv > ((3 * thr) >> 2)) ? 1 : 0;
+                int sign = code >> 3;
+                if (sign) dqv = -dqv;
+
+                int rec = se + dqv;
+                int pk0 = (sez + dqv) != 0 ? sgn(sez + dqv) : 0;
+                int dq0 = (dqv != 0) ? sgn(dqv) : 0;
+                if (tr) {
+                    a[0] = a[1] = 0;
+                    for (int k = 0; k < 6; ++k) b[k] = 0;
+                } else {
+                    int fa1 = clip((-a[0] * pk[0] * pk0) >> 5, -256, 255);
+                    a[1] = clip(a[1] + 128 * pk0 * pk[1] + fa1 - (a[1] >> 7), -12288, 12288);
+                    a[0] = clip(a[0] + 192 * pk0 * pk[0] - (a[0] >> 8), -(15360 - a[1]), 15360 - a[1]);
+                    for (int k = 0; k < 6; ++k) {
+                        b[k] += 128 * dq0 * sgn(-dq[k].sign) - (b[k] >> 8);
+                    }
+                }
+
+                pk[1] = pk[0];
+                pk[0] = (pk0 != 0) ? pk0 : 1;
+                sr[1] = sr[0];
+                sr[0] = to_float11(rec);
+                for (int k = 5; k > 0; --k) dq[k] = dq[k - 1];
+                dq[0] = to_float11(dqv);
+                dq[0].sign = sign;
+
+                td = (a[1] < -11776) ? 1 : 0;
+                dms += (kSpeed[code] << 4) + ((-dms) >> 5);
+                dml += (kSpeed[code] << 4) + ((-dml) >> 7);
+                if (tr) {
+                    ap = 256;
+                } else {
+                    ap += (-ap) >> 4;
+                    if (y <= 1535 || td != 0 || std::abs((dms << 2) - dml) >= (dml >> 3)) {
+                        ap += 0x20;
+                    }
+                }
+                yu = clip(y + kAdapt[code] + ((-y) >> 5), 544, 5120);
+                yl += yu + ((-yl) >> 6);
+                int al = (ap >= 256) ? 64 : (ap >> 2);
+                int slow = yl >> 6;
+                y = slow + ((yu - slow) * al) / 64;
+
+                se = 0;
+                for (int k = 0; k < 6; ++k) {
+                    se += fmul(to_float11(b[k] >> 2), dq[k]);
+                }
+                sez = se >> 1;
+                for (int k = 0; k < 2; ++k) {
+                    se += fmul(to_float11(a[k] >> 2), sr[k]);
+                }
+                se >>= 1;
+
+                out.push_back(static_cast<int16_t>(clip(rec, -8192, 8191) * 4));
             }
         }
         return out;
@@ -2029,7 +2125,11 @@ struct MldAudioEngine {
         size_t p = 10 + hdr_len;
         size_t end = std::min(size, static_cast<size_t>(8 + file_len));
 
-        std::vector<int16_t> adpcm_8k;
+        struct AdpcmClip {
+            int sample_rate = 8000;
+            std::vector<int16_t> samples;
+        };
+        std::vector<AdpcmClip> adpcm_clips;
 
         struct TempoChange {
             int32_t tick;
@@ -2066,8 +2166,11 @@ struct MldAudioEngine {
         };
         struct AdpcmEv {
             int32_t tick;
-            bool play;
-            int vol;
+            int ch;
+            int res_idx;
+            int vel;
+            int ch_vol;
+            int ch_pan;
         };
 
         std::vector<TempoChange> tempos = {{0, 60.0 / (120.0 * 48.0)}};
@@ -2094,9 +2197,13 @@ struct MldAudioEngine {
         int bend_msb[16];
         int bend_lsb[16];
         bool is_drum[16] = {false};
+        int adpcm_ch_vol[16];
+        int adpcm_ch_pan[16];
         for (int i = 0; i < 16; ++i) {
             ch_vol[i] = 52;
             ch_pan[i] = 32;
+            adpcm_ch_vol[i] = 63;
+            adpcm_ch_pan[i] = 32;
             bend_range[i] = 2;
             bend_msb[i] = 32;
             bend_lsb[i] = 32; // MFi3 fine pitch bend center is 32 (0x20)
@@ -2113,7 +2220,22 @@ struct MldAudioEngine {
             if (std::memcmp(tag, "adat", 4) == 0 && clen > 13) {
                 uint16_t ahdr = read_be16(data + p);
                 size_t aoff = std::min<size_t>(clen, 2 + ahdr);
-                adpcm_8k = decode_adpcm_8k(data + p + aoff, clen - aoff);
+                AdpcmClip clip;
+                if (ahdr >= 11 && data[p + 2] == 0x81) {
+                    size_t sp_pos = p + 4;
+                    size_t sp_end = p + aoff;
+                    while (sp_pos + 6 <= sp_end) {
+                        uint16_t slen = read_be16(data + sp_pos + 4);
+                        if (sp_pos + 6 + slen > sp_end) break;
+                        if (std::memcmp(data + sp_pos, "adpm", 4) == 0 && slen >= 3) {
+                            int sr_khz = data[sp_pos + 6];
+                            if (sr_khz > 0) clip.sample_rate = sr_khz * 1000;
+                        }
+                        sp_pos += 6 + slen;
+                    }
+                }
+                clip.samples = decode_g726_4bit(data + p + aoff, clen - aoff);
+                adpcm_clips.push_back(std::move(clip));
             } else if (std::memcmp(tag, "trac", 4) == 0 && trac_idx < 4) {
                 size_t tp = p;
                 size_t tend = p + clen;
@@ -2152,7 +2274,7 @@ struct MldAudioEngine {
                                 }
                             } else if (cmd == 0xBA) {
                                 int d_ch = (arg >> 3) & 0x0F;
-                                is_drum[d_ch] = (arg & 1) != 0;
+                                is_drum[d_ch] = (arg & 7) == 1;
                                 ch_prog_ticks[d_ch].push_back({ticks, prog[d_ch], is_drum[d_ch]});
                             } else if (cmd == 0xE1) {
                                 int v = (arg >> 6) & 3;
@@ -2212,14 +2334,36 @@ struct MldAudioEngine {
                         }
                     } else if ((st & 0x3F) == 0x3F) {
                         uint8_t cmd = data[tp + 2];
-                        if (cmd == 0x00 && tp + 5 <= tend) {
-                            uint8_t arg1 = data[tp + 3];
-                            uint8_t arg2 = data[tp + 4];
-                            adpcm_evs.push_back({ticks, (arg1 & 0x40) == 0, arg2 & 0x3F});
-                            tp += 5;
+                        if (st == 0x7F) {
+                            if (cmd < 0x80) {
+                                if (tp + 5 > tend) break;
+                                uint8_t arg1 = data[tp + 3];
+                                uint8_t arg2 = data[tp + 4];
+                                if (cmd == 0x00) {
+                                    int v = (arg1 >> 6) & 3;
+                                    int ch = trac_idx * 4 + v;
+                                    int res_idx = arg1 & 0x3F;
+                                    int vel = arg2 & 0x3F;
+                                    adpcm_evs.push_back({ticks, ch, res_idx, vel, adpcm_ch_vol[ch], adpcm_ch_pan[ch]});
+                                }
+                                tp += 5;
+                            } else if (cmd < 0xF0) {
+                                uint8_t arg = data[tp + 3];
+                                int v = (arg >> 6) & 3;
+                                int ch = trac_idx * 4 + v;
+                                if (cmd == 0x80) {
+                                    adpcm_ch_vol[ch] = arg & 0x3F;
+                                } else if (cmd == 0x81) {
+                                    adpcm_ch_pan[ch] = arg & 0x3F;
+                                }
+                                tp += 4;
+                            } else {
+                                if (tp + 5 > tend) break;
+                                uint16_t slen = read_be16(data + tp + 3);
+                                tp += 5 + slen;
+                            }
                         } else {
-                            uint8_t arg = data[tp + 3];
-                            adpcm_evs.push_back({ticks, (arg & 0x40) == 0, 60});
+                            // Non-0x7F special envelope (0x3F / 0xBF)
                             tp += 4;
                         }
                     } else {
@@ -2231,7 +2375,9 @@ struct MldAudioEngine {
                         int vel = (vel_oct >> 2) & 0x3F;
                         int ob = vel_oct & 3;
                         int osh = (ob == 0) ? 0 : (ob == 1 ? 1 : (ob == 2 ? -2 : -1));
-                        int midi_note = 35 + key_off + osh * 12;
+                        // MFi standard: melodic pitch 0 = A2 (MIDI 45), percussion (mode 1) pitch 0 = B1 (MIDI 35)
+                        int base_note = is_drum[ch] ? 35 : 45;
+                        int midi_note = base_note + key_off + osh * 12;
                         if (gate > 0) {
                             notes.push_back({
                                 ticks, ticks + gate, ch, midi_note, vel,
@@ -2275,16 +2421,19 @@ struct MldAudioEngine {
             // Allow natural SE / Jingle release tail so final notes don't cut off abruptly
             total_sec += 0.16;
         }
-        if (!adpcm_8k.empty()) {
-            double adpcm_sec = static_cast<double>(adpcm_8k.size()) / 8000.0;
+        if (!adpcm_clips.empty()) {
             if (!adpcm_evs.empty()) {
                 for (const auto& ae : adpcm_evs) {
-                    if (ae.play) {
-                        total_sec = std::max(total_sec, tick_to_sec(ae.tick) + adpcm_sec);
+                    if (ae.res_idx >= 0 && static_cast<size_t>(ae.res_idx) < adpcm_clips.size()) {
+                        const auto& clip = adpcm_clips[ae.res_idx];
+                        double clip_sec = static_cast<double>(clip.samples.size()) / static_cast<double>(clip.sample_rate);
+                        total_sec = std::max(total_sec, tick_to_sec(ae.tick) + clip_sec);
                     }
                 }
             } else {
-                total_sec = std::max(total_sec, adpcm_sec);
+                const auto& clip = adpcm_clips[0];
+                double clip_sec = static_cast<double>(clip.samples.size()) / static_cast<double>(clip.sample_rate);
+                total_sec = std::max(total_sec, clip_sec);
             }
         }
         total_sec = std::clamp(total_sec, 0.08, 300.0);
@@ -2950,37 +3099,37 @@ struct MldAudioEngine {
         }
         } // end FM backend branch
 
-        // Mix 8kHz ADPCM stream events (upsampled to 44.1kHz stereo center)
-        if (!adpcm_8k.empty()) {
-            auto mix_adpcm_at = [&](size_t start_frame, size_t stop_frame, float vol_scale) {
-                size_t max_f = std::min(total_frames, stop_frame);
-                const float center_gain = vol_scale * 0.7071f;
-                for (size_t f = start_frame; f < max_f; ++f) {
-                    double pos_8k = static_cast<double>(f - start_frame) * 8000.0 / SAMPLE_RATE;
-                    size_t idx0 = static_cast<size_t>(pos_8k);
-                    if (idx0 >= adpcm_8k.size()) break;
-                    size_t idx1 = std::min(adpcm_8k.size() - 1, idx0 + 1);
-                    double frac = pos_8k - idx0;
-                    double val = (1.0 - frac) * adpcm_8k[idx0] + frac * adpcm_8k[idx1];
-                    float sv = static_cast<float>(val / 32768.0) * center_gain;
-                    mix_l[f] += sv;
-                    mix_r[f] += sv;
+        // Mix G.726 ADPCM sampled-audio resource clips (upsampled to 44.1kHz stereo)
+        if (!adpcm_clips.empty()) {
+            auto mix_adpcm_clip = [&](const AdpcmClip& clip, size_t start_frame, float vol_scale, float pan_val) {
+                if (clip.samples.empty() || start_frame >= total_frames) return;
+                float norm = std::clamp(pan_val / 63.0f, 0.0f, 1.0f);
+                float theta = norm * 1.5707963268f;
+                float gain_l = std::cos(theta) * vol_scale;
+                float gain_r = std::sin(theta) * vol_scale;
+                double rate_ratio = static_cast<double>(clip.sample_rate) / static_cast<double>(SAMPLE_RATE);
+                for (size_t f = start_frame; f < total_frames; ++f) {
+                    double src_pos = static_cast<double>(f - start_frame) * rate_ratio;
+                    size_t idx0 = static_cast<size_t>(src_pos);
+                    if (idx0 >= clip.samples.size()) break;
+                    size_t idx1 = std::min(clip.samples.size() - 1, idx0 + 1);
+                    double frac = src_pos - idx0;
+                    double val = (1.0 - frac) * clip.samples[idx0] + frac * clip.samples[idx1];
+                    float sv = static_cast<float>(val / 32768.0);
+                    mix_l[f] += sv * gain_l;
+                    mix_r[f] += sv * gain_r;
                 }
             };
 
             if (adpcm_evs.empty()) {
-                mix_adpcm_at(0, total_frames, 0.85f);
+                mix_adpcm_clip(adpcm_clips[0], 0, 0.72f, 32.0f);
             } else {
-                for (size_t i = 0; i < adpcm_evs.size(); ++i) {
-                    if (!adpcm_evs[i].play) continue;
-                    size_t s0 = static_cast<size_t>(tick_to_sec(adpcm_evs[i].tick) * SAMPLE_RATE);
-                    size_t s1 = total_frames;
-                    for (size_t j = i + 1; j < adpcm_evs.size(); ++j) {
-                        s1 = static_cast<size_t>(tick_to_sec(adpcm_evs[j].tick) * SAMPLE_RATE);
-                        break;
-                    }
-                    float vscale = (std::max(20, adpcm_evs[i].vol) / 63.0f) * 0.9f;
-                    mix_adpcm_at(s0, s1, vscale);
+                for (const auto& ae : adpcm_evs) {
+                    if (ae.res_idx < 0 || static_cast<size_t>(ae.res_idx) >= adpcm_clips.size()) continue;
+                    size_t s0 = static_cast<size_t>(tick_to_sec(ae.tick) * SAMPLE_RATE);
+                    float vscale = (static_cast<float>(std::max(1, ae.vel)) / 63.0f) *
+                                   (static_cast<float>(std::max(1, ae.ch_vol)) / 63.0f) * 0.78f;
+                    mix_adpcm_clip(adpcm_clips[ae.res_idx], s0, vscale, static_cast<float>(ae.ch_pan));
                 }
             }
         }
