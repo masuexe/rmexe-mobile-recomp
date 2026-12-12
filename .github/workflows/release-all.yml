@@ -124,6 +124,17 @@ jobs:
           cmake --build build --config Release --parallel
           ./build/Release/test_nettai_guard.exe
           ./build/Release/test_rom_importer.exe
+      - name: Smoke-test collection startup on the default Windows stack
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD/third_party/SDL2-${{ env.SDL2_VERSION }}/lib/x64;$env:PATH"
+          foreach ($rom in 'PoN_jp', 'PoN', 'LoN_jp', 'LoN') {
+            $game = $rom.Split('_')[0]
+            $lang = if ($rom.EndsWith('_jp')) { 'jp' } else { 'en' }
+            if (!(Test-Path "assets/$rom/bin/$game.jar") -or !(Test-Path "assets/$rom/sp/$game.sp")) { continue }
+            ./build/Release/rmexe_collection.exe --game $game --lang $lang --headless --offline --fast-forward --max-frames 10
+            if ($LASTEXITCODE -ne 0) { throw "$game $lang startup failed ($LASTEXITCODE)" }
+          }
       - name: Package Windows artifact (no copyrighted .jar/.sp)
         shell: pwsh
         run: |

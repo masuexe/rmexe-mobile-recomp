@@ -202,7 +202,9 @@ struct PvpCommonState {
     std::array<int32_t, kInputHistorySize> local_inputs{};
     std::array<int32_t, kInputHistorySize> predicted_remote{};
     std::array<bool, kInputHistorySize> remote_confirmed{};
-    std::array<RollbackSlot<CoreT>, kRollbackWindow> rb_ring{};
+    // Engine resets construct a temporary even at single-player startup. Keep
+    // LoN's 2+ MiB of rollback slots off the stack and allocate them all up front.
+    std::vector<RollbackSlot<CoreT>> rb_ring = std::vector<RollbackSlot<CoreT>>(kRollbackWindow);
     std::array<TurnEmittedSe, kRollbackWindow> turn_emitted_se{};
     FastCombatSnapshot render_snap{};
     std::vector<int64_t> render_statics{};

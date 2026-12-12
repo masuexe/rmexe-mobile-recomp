@@ -5,6 +5,10 @@
 
 ## 已沉淀教训
 
+### [2026-12-12 | #7] 单机启动也会构造完整的 PvP 状态
+- **根因**：`generated_static_init` 用 `PvpEngineState{}` 重置全局状态。LoN 内嵌的 128 个回滚槽让临时对象超过 2 MiB，在 Windows x64 默认的 1 MiB 栈上触发 `0xC00000FD`。PoN 的回滚槽较小，同一启动路径可以通过。
+- **对策**：在堆上一次分配全部回滚槽，保留固定窗口。Windows 发布构建对可用的双作双区资源执行单机启动测试。Linux 可在子 shell 中用 `(ulimit -s 1024 && ./build/rmexe_collection --game lon --lang en --headless --offline --fast-forward --max-frames 10)` 复测。
+
 ### [2026-11-18 | `ad06ac4`] PvP 钩子不得在 `LOBBY_WAIT` / `HANDSHAKE` 阶段拦截单机，退出须全量复位
 - **根因**：`is_active()` 仅判断 `phase != Phase::IDLE`，导致处于 `LOBBY_WAIT` 或尚未建场的 `HANDSHAKE` 阶段时，`pvp_lon_intercept_ene_draw` 拦截了单机 `Ene.Draw`；且 `reset_common_exit_fields` 未清零 `eng.core`，`cleanup_and_restore_singleplayer` 未复位 `g_pvp_in_ene_hit_passthrough`。
 - **对策**：战场拦截统一以 `is_arena_ready()` 为门控；退出清理必须复位 `eng.core = CoreT{}` 与全部全局 passthrough 标志，并在 PoN/LoN 自测中保留单机大厅回归用例（已纳入 `tools/gate.py` 契约检查）。
