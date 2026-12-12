@@ -28,10 +28,6 @@ void set_cli_translation_path(const std::string& path);
 void set_cli_font_mode(int mode);
 void set_cli_font_paths(const std::string& pixel_font, const std::string& hd_font);
 
-// Configure audio synth backend (-1 = unset, 0 = FM retro, 1 = SF2 wavetable) and optional SoundFont override
-void set_cli_audio_synth_mode(int mode);
-void set_cli_soundfont_path(const std::string& sf2_path);
-
 // CLI overrides for Assist / QoL Cheat settings (all persisted values remain intact unless overridden)
 void set_cli_assist_buster_mult(int32_t mult);
 void set_cli_assist_damage_pct(int32_t pct);

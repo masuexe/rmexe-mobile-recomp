@@ -914,12 +914,6 @@ int main(int argc, char** argv) {
             cli_pixel_font = argv[++i];
         } else if (arg == "--hd-font" && i + 1 < argc) {
             cli_hd_font = argv[++i];
-        } else if ((arg == "--soundfont" || arg == "--sf2") && i + 1 < argc) {
-            rmexe::set_cli_soundfont_path(argv[++i]);
-        } else if ((arg == "--audio-synth" || arg == "--audio-mode") && i + 1 < argc) {
-            std::string am = rmexe::to_lower_ascii(argv[++i]);
-            if (am == "fm" || am == "ymu" || am == "retro" || am == "0") rmexe::set_cli_audio_synth_mode(0);
-            else if (am == "sf2" || am == "wavetable" || am == "gm" || am == "1") rmexe::set_cli_audio_synth_mode(1);
         } else if (arg == "--max-frames" && i + 1 < argc) max_frames = std::atoi(argv[++i]);
         else if (arg == "--headless") headless = true;
         else if (arg == "--fast-forward") fast_forward = true;
@@ -947,7 +941,6 @@ int main(int argc, char** argv) {
                       << "  --offline             Use built-in offline Capcom i-mode simulation\n"
                       << "  --name <nick>         Override player nickname\n"
                       << "  --font-mode <hd|pixel> Font rendering mode\n"
-                      << "  --audio-synth <sf2|fm> Audio synthesizer backend\n"
                       << "  --asset-dir <dir>     Override asset root directory\n"
                       << "  --data-dir <dir>      Override save/config data directory\n";
             return 0;

@@ -19,7 +19,7 @@ Supports both the **original Japanese releases** (`PoN_jp`, `LoN_jp`) and the **
 - **Clean-Room Native DoJa + CLDC 1.1 Runtime ([`runtime/doja_runtime.cpp`](runtime/doja_runtime.cpp))**:
   - **240×240 Software Rasterizer & 60 FPS Motion Interpolator**: Full support for `Graphics.drawImage`, `drawScaledImage`, `setFlipMode`, `setOrigin`, `fillRect`, `drawRect`, offscreen `Image` targets, and color-key transparency. Includes a display-list sub-frame motion interpolator (`FrameInterpolator`) that delivers smooth **60 FPS** isometric map scrolling and sprite movement over the deterministic 15 Hz logic loop without altering game speed, with instant **60 FPS / 15 FPS** switching (`F3`, `F1` menu, `--fps 60|15`, `controls.cfg`).
   - **Hardware-Style Indexed GIF89a & Palette Swapping**: Built-in LZW GIF decoder for `PalettedImage` and `MediaImage`, supporting real-time `Palette.setEntry` / `setPalette` swaps used for enemy element coloring, damage flashes, and battle transitions.
-  - **Authentic Flip-Phone Yamaha MA-3 (`YMU762`) / MA-5 (`YMU765`) Stereo FM Audio ([`common/ymu762_fm.hpp`](common/ymu762_fm.hpp))**: 44.1 kHz stereo MFi2/MFi5 (`.mld`) synthesizer featuring 6-waveform 4-Operator (dual 2-Op stack) phase-modulation FM instrument patches, a 26-note MA-3 drum kit, dedicated *Rockman EXE* battle SE synthesis, panpot/expression/12-bit pitch-bend/vibrato timelines, MA-5 stereo reflection DSP, click-free loop crossfading, and FNV-1a deduplicated on-demand synthesis.
+  - **MLDPlayer MFi Audio**: Parses and renders `.mld` music and effects to stereo PCM, including G.726 sampled audio, with cached playback, looping BGM, and the existing four-port SDL mixer.
   - **Embedded ZIP / `JarInflater` & ScratchPad Loader**: Stream-based `PK\x03\x04` deflate extractor (`zlib`) with automatic detection of the 64-byte DoJa SDK `.sp` header (`511,964` / `512,064` bytes).
   - **Copy-on-Write Save Overlay (`.sav`)**: Keeps original `.jar` and `.sp` files strictly read-only while persisting player save data, downloaded quests, and seasonal courses to `.sav` overlays.
   - **Dual-Mode Capcom i-mode Network & Unified PvP Server ([`common/capcom_protocol.hpp`](common/capcom_protocol.hpp), [`common/pvp_protocol.hpp`](common/pvp_protocol.hpp), [`server/rmexe_server.cpp`](server/rmexe_server.cpp))**:
@@ -47,7 +47,7 @@ rmexe-mobile-recomp/
 │   └── ymu762_fm.hpp        # Yamaha MA-3 (YMU762) / MA-5 (YMU765) 6-waveform ROM & 4-Op FM patches
 ├── runtime/
 │   ├── doja_runtime.hpp     # Deterministic heap, slot types, and DoJaRuntime interface
-│   ├── doja_runtime.cpp     # Clean-room DoJa/CLDC runtime, MA-3/MA-5 FM audio, 60 FPS interpolator, UI
+│   ├── doja_runtime.cpp     # Clean-room DoJa/CLDC runtime, MLDPlayer audio, 60 FPS interpolator, UI
 │   ├── pvp_pon_engine.inl   # Symmetric 2-player GGPO rollback online PvP engine for PoN
 │   ├── net_config.hpp       # CLI/config network, FPS mode & player identity bridge
 │   └── main.cpp             # CLI entry point, headless smoke-test & frame capture harness
@@ -82,6 +82,8 @@ Place the original Japanese and/or English patched files in `assets/` as documen
 | `lon_en_recomp` | `assets/LoN/bin/LoN.jar` | `assets/LoN/sp/LoN.sp` |
 
 ### 2. Configure and Build with CMake
+
+The first configure downloads the pinned [MLDPlayer](https://github.com/Zero3K/MLDPlayer) source revision, so it requires access to GitHub.
 
 ```bash
 cmake -B build
@@ -180,7 +182,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the complete engineering design.
 
 ### Completed Milestones
 - [x] **Phase 1**: Static Bytecode & ScratchPad Survey (`tools/survey_doja.py`)
-- [x] **Phase 2**: Ahead-of-Time JVM-to-C++20 Recompiler, SDL2 Native Runtime & Yamaha MA-3/MA-5 Stereo FM Audio
+- [x] **Phase 2**: Ahead-of-Time JVM-to-C++20 Recompiler, SDL2 Native Runtime & MLDPlayer MFi Audio
 - [x] **Phase 3**: 60 FPS Display-List Motion Interpolation & Instant `60 FPS / 15 FPS` Toggle
 - [x] **Phase 4**: Unified Capcom Server & Real-Time PvP NetBattle with GGPO Rollback Netcode (`PoN` & `LoN` JP/EN)
 - [x] **Phase 5**: 100% Simplified Chinese Localization Overlay (`PoN` & `LoN`), Runtime Font Selector, QoL/Assist System & Dual-Slot Autosave

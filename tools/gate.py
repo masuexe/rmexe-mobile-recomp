@@ -30,7 +30,7 @@ TARGET_BINARIES = [
 
 
 def run_step(title: str, cmd: list[str], cwd: Path = ROOT_DIR) -> None:
-    print(f"\n==> [{title}] {' '.join(cmd)}")
+    print(f"\n==> [{title}] {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(f"Step '{title}' failed with exit code {proc.returncode}")

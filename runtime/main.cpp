@@ -157,18 +157,6 @@ int main(int argc, char** argv) {
             cli_pixel_font = argv[++i];
         } else if (arg == "--hd-font" && i + 1 < argc) {
             cli_hd_font = argv[++i];
-        } else if ((arg == "--soundfont" || arg == "--sf2") && i + 1 < argc) {
-            rmexe::set_cli_soundfont_path(argv[++i]);
-        } else if ((arg == "--audio-synth" || arg == "--audio-mode") && i + 1 < argc) {
-            std::string am = argv[++i];
-            for (char& ch : am) {
-                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-            }
-            if (am == "fm" || am == "ymu" || am == "retro" || am == "0") {
-                rmexe::set_cli_audio_synth_mode(0);
-            } else if (am == "sf2" || am == "wavetable" || am == "gm" || am == "1") {
-                rmexe::set_cli_audio_synth_mode(1);
-            }
         } else if (arg == "--max-frames" && i + 1 < argc) {
             max_frames = std::atoi(argv[++i]);
         } else if (arg == "--dump-ppm" && i + 1 < argc) {
@@ -232,8 +220,6 @@ int main(int argc, char** argv) {
                       << "  --font <path>         Override font file for both pixel and HD modes\n"
                       << "  --pixel-font <path>   Override 12px pixel font file (.ttf/.ttc/.otf)\n"
                       << "  --hd-font <path>      Override HD smooth font file (.ttf/.ttc/.otf)\n"
-                      << "  --audio-synth <mode>  Audio backend: sf2 (GM wavetable, default), fm (Yamaha MA-5)\n"
-                      << "  --soundfont <path>    Override SoundFont (.sf2) file for GM wavetable playback\n"
                       << "  --headless            Run without opening an SDL window\n"
                       << "  --fast-forward        Disable frame sleep for rapid testing\n"
                       << "  --max-frames <N>      Exit after N rendered frames\n"
