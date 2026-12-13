@@ -4282,6 +4282,75 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
         return (sref > 0) ? rt.get(sref).str : "?";
     };
 
+    auto white_pixel_summary = [&](int x0, int x1, int y0, int y1) -> std::string {
+        const uint32_t* fb = rt.framebuffer();
+        int count = 0;
+        int min_x = x1, min_y = y1, max_x = -1, max_y = -1;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                if (fb[y * 240 + x] == 0xFFFFFFFFu) {
+                    ++count;
+                    min_x = std::min(min_x, x);
+                    min_y = std::min(min_y, y);
+                    max_x = std::max(max_x, x);
+                    max_y = std::max(max_y, y);
+                }
+            }
+        }
+        std::string summary = "white_px=" + std::to_string(count);
+        if (count > 0) {
+            summary += " bbox=(" + std::to_string(min_x) + "," + std::to_string(min_y) +
+                       ")-(" + std::to_string(max_x) + "," + std::to_string(max_y) + ")";
+        } else {
+            summary += " bbox=none";
+        }
+        return summary;
+    };
+
+    auto count_bright_rect_px = [&](int x0, int x1, int y0, int y1) -> int {
+        const uint32_t* fb = rt.framebuffer();
+        int count = 0;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                uint32_t px = fb[y * 240 + x];
+                if (((px >> 16) & 0xFFu) >= 192u &&
+                    ((px >> 8) & 0xFFu) >= 192u &&
+                    (px & 0xFFu) >= 192u) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+
+    auto bright_pixel_summary = [&](int x0, int x1, int y0, int y1) -> std::string {
+        const uint32_t* fb = rt.framebuffer();
+        int count = 0;
+        int min_x = x1, min_y = y1, max_x = -1, max_y = -1;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                uint32_t px = fb[y * 240 + x];
+                if (((px >> 16) & 0xFFu) >= 192u &&
+                    ((px >> 8) & 0xFFu) >= 192u &&
+                    (px & 0xFFu) >= 192u) {
+                    ++count;
+                    min_x = std::min(min_x, x);
+                    min_y = std::min(min_y, y);
+                    max_x = std::max(max_x, x);
+                    max_y = std::max(max_y, y);
+                }
+            }
+        }
+        std::string summary = "bright_px=" + std::to_string(count);
+        if (count > 0) {
+            summary += " bbox=(" + std::to_string(min_x) + "," + std::to_string(min_y) +
+                       ")-(" + std::to_string(max_x) + "," + std::to_string(max_y) + ")";
+        } else {
+            summary += " bbox=none";
+        }
+        return summary;
+    };
+
     auto reset_test_arena = [&](int32_t hp0, int32_t hp1, int32_t zoku0 = 0, int32_t zoku1 = 0, int32_t ata_lv = 1) {
         rt.restore_full_snapshot(base_heap);
         generated_restore_statics(base_statics);
@@ -6132,17 +6201,7 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
             queue_tips_fifo(0, {2}); // P0 Cannon (to trigger P1's Kawarimi later)
             queue_tips_fifo(1, {static_cast<int16_t>(tid_antidmg)}); // P1 Kawarimi / AntiDmg
 
-            auto count_white_rect_px = [&](int x0, int x1, int y0, int y1) -> int {
-                int cnt = 0;
-                for (int y = y0; y <= y1; ++y) {
-                    for (int x = x0; x < x1; ++x) {
-                        if (fb[y * 240 + x] == 0xFFFFFFFFu) ++cnt;
-                    }
-                }
-                return cnt;
-            };
-
-            // Measure exact white-pixel signature of "????" when drawn centered on right half at y=80
+            // Measure "????" width when drawn centered on right half at y=80
             int32_t qmark_w = 24;
             Ref qm_ref = get_trap_mask_str_ref(rt);
             if (sf_app_CpCanvas_f > 0) {
@@ -6168,21 +6227,40 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
                 // P1's own client (local_idx = 1): sees real chip name on left half (x in [0, 120))
                 g_pvp_eng.local_idx = 1;
                 render_pvp_combat_frame(rt, cp);
-                int own_left_px = count_white_rect_px(0, 120, 66, 80);
+                int own_left_px = count_bright_rect_px(0, 120, 66, 80);
+                std::string own_left_summary = white_pixel_summary(0, 120, 66, 80);
                 // P0's client (local_idx = 0): opponent P1 used trap -> sees "????" on right half!
                 g_pvp_eng.local_idx = 0;
                 render_pvp_combat_frame(rt, cp);
-                int opp_right_px = count_white_rect_px(120, 240, 66, 80);
+                int opp_right_px = count_bright_rect_px(120, 240, 66, 80);
+                std::string opp_right_summary = white_pixel_summary(120, 240, 66, 80);
                 // Verify "????" bounding span on right half is strictly inside [(120 - qmark_w)/2 + 120 .. + qmark_w]
                 int32_t mask_tx = std::clamp<int32_t>((120 - qmark_w) / 2 + 120, 0, std::max<int32_t>(0, 240 - qmark_w));
                 int outside_mask_px =
-                    count_white_rect_px(120, mask_tx, 66, 80) +
-                    count_white_rect_px(mask_tx + qmark_w + 1, 240, 66, 80);
+                    count_bright_rect_px(120, mask_tx, 66, 80) +
+                    count_bright_rect_px(mask_tx + qmark_w + 1, 240, 66, 80);
                 if (own_left_px <= 0 || opp_right_px <= 0 || outside_mask_px != 0 || own_left_px == opp_right_px) {
                     fail_msg("SuiteE-TrapMaskBanner",
                              "Expected P1 real trap name (" + std::to_string(own_left_px) +
-                             " px) vs P0 masked ???? (" + std::to_string(opp_right_px) +
-                             " px, outside=" + std::to_string(outside_mask_px) + ")");
+                             " bright px) vs P0 masked ???? (" + std::to_string(opp_right_px) +
+                             " px, outside=" + std::to_string(outside_mask_px) + "); trap_tid=" +
+                             std::to_string(tid_antidmg) + " trap_name='" + tip_name_of(tid_antidmg) +
+                             "' qmark_w=" + std::to_string(qmark_w) + " mask_x=[" +
+                             std::to_string(mask_tx) + "," + std::to_string(mask_tx + qmark_w) +
+                             ") own_left{" + bright_pixel_summary(0, 120, 66, 80) +
+                             "} opp_right{" + bright_pixel_summary(120, 240, 66, 80) +
+                             "} exact own_left{" + own_left_summary + "} opp_right{" + opp_right_summary +
+                             "} stop_cnt=" + std::to_string(sf_app_CpCanvas_stop_cnt) +
+                             " P1(tf=" + std::to_string(g_pvp_eng.core.tf_slots[1].tf_state) +
+                             ",owner=" + std::to_string(g_pvp_eng.core.tf_slots[1].owner) +
+                             ",flags=" + std::to_string(g_pvp_eng.core.tf_slots[1].flags) +
+                             ",ann=" + std::to_string(g_pvp_eng.core.tf_slots[1].ann_cnt) +
+                             ",trap_lock=" + std::to_string(g_pvp_eng.core.tf_slots[1].trap_lock) +
+                             ",wana=" + std::to_string(g_pvp_eng.core.sides[1].wana) +
+                             ") tf_turn_owner=" + std::to_string(g_pvp_eng.core.tf_turn_owner) +
+                             " tf_unwinding=" + std::to_string(g_pvp_eng.core.tf_unwinding) +
+                             " stop_ch=" + std::to_string(sf_app_CpCanvas_stop_ch) +
+                             " board_orient=" + std::to_string(g_pvp_eng.core.board_orient));
                 }
 
                 // Finish P1's Kawarimi Time-Freeze so P1.wana == 5 is active
@@ -6193,23 +6271,48 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
                     fail_msg("SuiteE-TrapArmed", "Expected P1.wana == 5 after Kawarimi Time-Freeze");
                 } else {
                     // On P0's client (local_idx = 0): P0 has no trap (left x=5..5+qmark_w empty),
-                    // P1 has active trap (right x=expected_rx..expected_rx+qmark_w has white "????" at y=63..75)
+                    // P1 has active trap (right x=expected_rx..expected_rx+qmark_w has bright "????" at y=63..75)
                     g_pvp_eng.local_idx = 0;
                     render_pvp_combat_frame(rt, cp);
-                    int p0_left_hud = count_white_rect_px(5, 5 + qmark_w, 63, 75);
-                    int p0_right_hud = count_white_rect_px(expected_rx, expected_rx + qmark_w, 63, 75);
+                    int p0_left_hud = count_bright_rect_px(5, 5 + qmark_w, 63, 75);
+                    int p0_right_hud = count_bright_rect_px(expected_rx, expected_rx + qmark_w, 63, 75);
+                    std::string p0_left_summary = white_pixel_summary(5, 5 + qmark_w, 63, 75);
+                    std::string p0_right_summary = white_pixel_summary(expected_rx, expected_rx + qmark_w, 63, 75);
+                    std::string p0_hud_band_summary = white_pixel_summary(0, 240, 40, 100);
+                    std::string p0_hud_band_bright = bright_pixel_summary(0, 240, 40, 100);
                     // On P1's client (local_idx = 1): P1 has active trap at top-left (x=5..5+qmark_w), right empty!
                     g_pvp_eng.local_idx = 1;
                     render_pvp_combat_frame(rt, cp);
                     g_pvp_eng.local_idx = 0;
-                    int p1_left_hud = count_white_rect_px(5, 5 + qmark_w, 63, 75);
-                    int p1_right_hud = count_white_rect_px(expected_rx, expected_rx + qmark_w, 63, 75);
+                    int p1_left_hud = count_bright_rect_px(5, 5 + qmark_w, 63, 75);
+                    int p1_right_hud = count_bright_rect_px(expected_rx, expected_rx + qmark_w, 63, 75);
+                    std::string p1_left_summary = white_pixel_summary(5, 5 + qmark_w, 63, 75);
+                    std::string p1_right_summary = white_pixel_summary(expected_rx, expected_rx + qmark_w, 63, 75);
+                    std::string p1_hud_band_summary = white_pixel_summary(0, 240, 40, 100);
+                    std::string p1_hud_band_bright = bright_pixel_summary(0, 240, 40, 100);
                     if (p0_left_hud != 0 || p0_right_hud <= 0 ||
                         p1_left_hud != p0_right_hud || p1_right_hud != 0) {
                         fail_msg("SuiteE-ActiveTrapHud",
-                                 "Active trap ???? HUD mismatch: P0(L=" + std::to_string(p0_left_hud) +
+                                 "Active trap ???? HUD mismatch (bright px): P0(L=" + std::to_string(p0_left_hud) +
                                  ",R=" + std::to_string(p0_right_hud) + ") P1(L=" +
-                                 std::to_string(p1_left_hud) + ",R=" + std::to_string(p1_right_hud) + ")");
+                                 std::to_string(p1_left_hud) + ",R=" + std::to_string(p1_right_hud) +
+                                 "); qmark_w=" + std::to_string(qmark_w) + " expected_rx=" +
+                                 std::to_string(expected_rx) + " P1(wana=" +
+                                 std::to_string(g_pvp_eng.core.sides[1].wana) + ",tf=" +
+                                 std::to_string(g_pvp_eng.core.tf_slots[1].tf_state) + ") P0-left{" +
+                                 p0_left_summary + "} P0-right{" + p0_right_summary + "} P1-left{" +
+                                 p1_left_summary + "} P1-right{" + p1_right_summary +
+                                 "} bright P0-left{" + bright_pixel_summary(5, 5 + qmark_w, 63, 75) +
+                                 "} P0-right{" + bright_pixel_summary(expected_rx, expected_rx + qmark_w, 63, 75) +
+                                 "} P1-left{" + bright_pixel_summary(5, 5 + qmark_w, 63, 75) +
+                                 "} P1-right{" + bright_pixel_summary(expected_rx, expected_rx + qmark_w, 63, 75) +
+                                 "} P0-band{" + p0_hud_band_summary + "} P1-band{" +
+                                 p1_hud_band_summary + "} bright bands P0{" + p0_hud_band_bright +
+                                 "} P1{" + p1_hud_band_bright +
+                                 "} expected_draw(P0-local=0,P0-opp=1;P1-local=1,P1-opp=0)"
+                                 " canvas=" + std::to_string(sf_app_CpCanvas_g) +
+                                 " font=" + std::to_string(sf_app_CpCanvas_f) +
+                                 " board_orient=" + std::to_string(g_pvp_eng.core.board_orient));
                     }
 
                     // Now P0 fires Cannon to trigger P1's Kawarimi: verify effect 59 spawns and effect 39 ("!!") NEVER spawns!
@@ -6237,8 +6340,8 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
                     }
                     // After Kawarimi triggers, both left and right "????" HUD indicators must clear
                     render_pvp_combat_frame(rt, cp);
-                    if (count_white_rect_px(5, 5 + qmark_w, 63, 75) != 0 ||
-                        count_white_rect_px(expected_rx, expected_rx + qmark_w, 63, 75) != 0) {
+                    if (count_bright_rect_px(5, 5 + qmark_w, 63, 75) != 0 ||
+                        count_bright_rect_px(expected_rx, expected_rx + qmark_w, 63, 75) != 0) {
                         fail_msg("SuiteE-TrapClearedHud", "Expected ???? HUD to clear after Kawarimi triggered");
                     }
                 }
@@ -8627,16 +8730,6 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
                        (static_cast<uint32_t>(g & 0xFF) << 8) |
                        static_cast<uint32_t>(b & 0xFF);
             };
-            auto count_white_rect_px = [&](int x0, int x1, int y0, int y1) -> int {
-                int cnt = 0;
-                for (int y = y0; y <= y1; ++y) {
-                    for (int x = x0; x < x1; ++x) {
-                        if (fb[y * 240 + x] == 0xFFFFFFFFu) ++cnt;
-                    }
-                }
-                return cnt;
-            };
-
             if (tid_antidmg > 0 && tid_antinavi > 0) {
                 reset_test_arena(500, 500, 0, 0, 1);
                 queue_tips_fifo(0, {137});
@@ -8648,16 +8741,41 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
                 uint16_t h0 = compute_combat_state_hash(rt);
                 g_pvp_eng.local_idx = 0;
                 render_pvp_combat_frame(rt, cp);
-                int p0_right_qmark = count_white_rect_px(120, 240, 66, 80);
+                int p0_right_qmark = count_bright_rect_px(120, 240, 66, 80);
+                std::string p0_right_summary = white_pixel_summary(120, 240, 66, 80);
                 g_pvp_eng.local_idx = 1;
                 render_pvp_combat_frame(rt, cp);
-                int p1_left_real = count_white_rect_px(0, 120, 66, 80);
+                int p1_left_real = count_bright_rect_px(0, 120, 66, 80);
+                std::string p1_left_summary = white_pixel_summary(0, 120, 66, 80);
                 g_pvp_eng.local_idx = 0;
-                if (compute_combat_state_hash(rt) != h0 || p0_right_qmark <= 0 || p1_left_real <= 0 ||
+                uint16_t h_after_render = compute_combat_state_hash(rt);
+                if (h_after_render != h0 || p0_right_qmark <= 0 || p1_left_real <= 0 ||
                     p0_right_qmark == p1_left_real) {
                     fail_msg("SuiteG4-CutInTrapMask",
                              "Cut-in Kawarimi banner mask or read-only render check failed: qmark=" +
-                             std::to_string(p0_right_qmark) + " real=" + std::to_string(p1_left_real));
+                             std::to_string(p0_right_qmark) + " real=" + std::to_string(p1_left_real) +
+                             " hash_before=" + std::to_string(h0) + " hash_after=" +
+                             std::to_string(h_after_render) + " trap_tid=" + std::to_string(tid_antidmg) +
+                             " trap_name='" + tip_name_of(tid_antidmg) + "' stop_cnt=" +
+                             std::to_string(sf_app_CpCanvas_stop_cnt) + " stop_time=" +
+                             std::to_string(sf_app_CpCanvas_stop_time) + " P0(tf=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[0].tf_state) + ",owner=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[0].owner) + ",flags=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[0].flags) + ",ann=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[0].ann_cnt) + ",lock=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[0].trap_lock) + ") P1(tf=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[1].tf_state) + ",owner=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[1].owner) + ",flags=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[1].flags) + ",ann=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[1].ann_cnt) + ",lock=" +
+                             std::to_string(g_pvp_eng.core.tf_slots[1].trap_lock) + ") P0-right{" +
+                             p0_right_summary + "} P1-left{" + p1_left_summary + "} bright P0-right{" +
+                             bright_pixel_summary(120, 240, 66, 80) + "} P1-left{" +
+                             bright_pixel_summary(0, 120, 66, 80) + "} tf_turn_owner=" +
+                             std::to_string(g_pvp_eng.core.tf_turn_owner) + " tf_unwinding=" +
+                             std::to_string(g_pvp_eng.core.tf_unwinding) + " stop_ch=" +
+                             std::to_string(sf_app_CpCanvas_stop_ch) + " board_orient=" +
+                             std::to_string(g_pvp_eng.core.board_orient));
                 }
 
                 // Check continuous dark backdrop (dark_steps=3) across cut-in action, 3->4 resume, and 4t unwind
@@ -8710,7 +8828,7 @@ static int run_pvp_headless_self_test(DojaRuntime& rt, Ref cp) {
                         (g_pvp_eng.core.tf_slots[1].flags & kTfFlagStolenAntiNavi) != 0) {
                         g_pvp_eng.local_idx = 0;
                         render_pvp_combat_frame(rt, cp);
-                        int opp_stolen_px = count_white_rect_px(120, 240, 66, 80);
+                        int opp_stolen_px = count_bright_rect_px(120, 240, 66, 80);
                         if (opp_stolen_px <= 0 || opp_stolen_px == p0_right_qmark) {
                             fail_msg("SuiteG4-StolenAntiNaviUnmasked",
                                      "Expected stolen Roll banner unmasked on P0 client, got px=" +

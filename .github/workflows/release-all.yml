@@ -33,8 +33,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
+          set -euxo pipefail
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build libsdl2-dev zlib1g-dev python3 openssl curl
+          cmake --version
+          ninja --version
+          gcc --version
+          g++ --version
+          python3 --version
       - name: Fetch compile-time assets (if RMEXE_ASSETS_URL secret is set)
         env:
           ASSETS_URL: ${{ secrets.RMEXE_ASSETS_URL }}
@@ -54,18 +60,21 @@ jobs:
           fi
       - name: Run contract checks & build
         run: |
+          set -euxo pipefail
           python3 tools/gate.py --check-only
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRMEXE_BUILD_COLLECTION=ON
-          cmake --build build -j$(nproc)
+          cmake --log-level=VERBOSE -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRMEXE_BUILD_COLLECTION=ON
+          cmake --build build --verbose -j$(nproc)
           ./build/test_nettai_guard
           ./build/test_rom_importer
       - name: Run quick PvP self-tests (when ROMs present)
         run: |
+          set -euxo pipefail
           if [ -x build/pon_jp_recomp ] || [ -x build/lon_jp_recomp ]; then
-            python3 tools/gate.py --quick
+            PYTHONUNBUFFERED=1 python3 tools/gate.py --quick
           fi
       - name: Package Linux artifact (no copyrighted .jar/.sp)
         run: |
+          set -euxo pipefail
           mkdir -p dist/rmexe-linux-x64/assets
           cp build/rmexe_server dist/rmexe-linux-x64/
           for bin in rmexe_collection; do

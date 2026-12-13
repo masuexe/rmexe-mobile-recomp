@@ -2,12 +2,14 @@
 #define SDL_MAIN_HANDLED
 #endif
 #include "doja_runtime.hpp"
+#include "mld_audio_playback.hpp"
 #include "net_config.hpp"
 #include "touch_controls.hpp"
 #include "../common/cp932_table.hpp"
 #include "../common/localization.hpp"
 #include "../common/pvp_protocol.hpp"
 #include "../common/ymu762_fm.hpp"
+#include <mld_player.hpp>
 
 #if __has_include(<SDL2/SDL.h>)
 #include <SDL2/SDL.h>
@@ -1557,6 +1559,7 @@ inline std::string friendly_sf2_display_name(const std::string& path_or_name) {
 struct MldSound {
     std::vector<uint8_t> raw_mld;
     std::vector<int16_t> pcm; // Interleaved Stereo L/R (2 * total_frames)
+    std::shared_ptr<mld::Song> parsed_song;
     size_t total_frames = 0;
     size_t loop_start_frame = 0;
     size_t loop_end_frame = 0;
@@ -1567,8 +1570,8 @@ struct MldSound {
 };
 
 struct MldAudioEngine {
-    static constexpr int SAMPLE_RATE = 44100;
-    static constexpr int NUM_PORTS = 4;
+    static constexpr int SAMPLE_RATE = 22050;
+    static constexpr int NUM_PORTS = mld_audio::kNumPorts;
 
     struct SoundFontEntry {
         std::string path;
@@ -2095,8 +2098,14 @@ struct MldAudioEngine {
             }
             auto snd = std::make_shared<MldSound>();
             snd->raw_mld.assign(data, data + size);
-            // Fast 0.01ms metadata scan for duration_ms & has_loop (PCM synthesized lazily on first play)
-            synthesize_mld_impl(*snd, false, nullptr);
+            try {
+                snd->parsed_song = std::make_shared<mld::Song>(mld::parse(snd->raw_mld));
+                snd->duration_ms = static_cast<int32_t>(
+                    std::ceil(snd->parsed_song->durationSeconds * 1000.0));
+                snd->has_loop = snd->parsed_song->loopsForeverFromStart;
+            } catch (const std::exception&) {
+                snd->synthesized = true;
+            }
             int id = static_cast<int>(sounds.size());
             sounds.push_back(std::move(snd));
             mld_cache[h] = id;
@@ -3197,31 +3206,48 @@ struct MldAudioEngine {
     void play_port(int port, int sound_id, int volume, Ref presenter_ref, int64_t now_ms) {
         if (port < 0 || port >= NUM_PORTS) return;
         std::shared_ptr<MldSound> snd_ptr;
-        bool need_synth = false;
-        uint32_t target_gen = 0;
+        std::shared_ptr<mld::Song> parsed_song;
+        bool need_render = false;
+        bool render_loop = false;
+        int32_t duration_ms = 250;
         {
             std::lock_guard<std::mutex> lk(mtx);
             if (sound_id < 0 || static_cast<size_t>(sound_id) >= sounds.size()) return;
             snd_ptr = sounds[sound_id];
-            target_gen = current_synth_gen;
-            need_synth = (dev_id != 0 && (!snd_ptr->synthesized || snd_ptr->synth_gen != target_gen));
+            need_render = (dev_id != 0 && !snd_ptr->synthesized);
+            parsed_song = snd_ptr->parsed_song;
+            render_loop = snd_ptr->has_loop;
+            duration_ms = snd_ptr->duration_ms;
         }
-        if (need_synth && snd_ptr) {
-            // Synthesize outside audio callback lock so active ports never stutter
-            tsf* sf2_copy = acquire_sf2_copy();
-            MldSound tmp;
-            tmp.raw_mld = snd_ptr->raw_mld;
-            synthesize_mld_impl(tmp, true, sf2_copy);
-            release_sf2_copy(sf2_copy);
+        if (need_render && snd_ptr && parsed_song) {
+            MldSound rendered;
+            auto render_wave = [&](bool loop) {
+                auto wave = mld::render(*parsed_song, loop);
+                rendered.pcm = std::move(wave.stereoSamples);
+                rendered.total_frames = rendered.pcm.size() / 2;
+                rendered.loop_start_frame = 0;
+                rendered.loop_end_frame = rendered.total_frames;
+                rendered.has_loop = loop;
+                rendered.duration_ms = duration_ms;
+            };
+            try {
+                render_wave(render_loop);
+            } catch (const std::exception&) {
+                if (render_loop) {
+                    try {
+                        render_wave(false);
+                    } catch (const std::exception&) {
+                    }
+                }
+            }
             std::lock_guard<std::mutex> lk(mtx);
-            if (current_synth_gen == target_gen && (!snd_ptr->synthesized || snd_ptr->synth_gen != target_gen)) {
-                snd_ptr->pcm = std::move(tmp.pcm);
-                snd_ptr->total_frames = tmp.total_frames;
-                snd_ptr->loop_start_frame = tmp.loop_start_frame;
-                snd_ptr->loop_end_frame = tmp.loop_end_frame;
-                snd_ptr->has_loop = tmp.has_loop;
-                snd_ptr->duration_ms = tmp.duration_ms;
-                snd_ptr->synth_gen = target_gen;
+            if (!snd_ptr->synthesized) {
+                snd_ptr->pcm = std::move(rendered.pcm);
+                snd_ptr->total_frames = rendered.total_frames;
+                snd_ptr->loop_start_frame = rendered.loop_start_frame;
+                snd_ptr->loop_end_frame = rendered.loop_end_frame;
+                snd_ptr->has_loop = rendered.has_loop;
+                snd_ptr->duration_ms = rendered.duration_ms;
                 snd_ptr->synthesized = true;
             }
         }
@@ -3232,7 +3258,7 @@ struct MldAudioEngine {
         ps.frame_pos = 0;
         ps.volume = std::clamp(volume, 0, 100);
         ps.playing = true;
-        ps.loop = (port == 0 && snd.has_loop);
+        ps.loop = mld_audio::should_loop_on_port(port, snd.has_loop);
         ps.active_presenter = presenter_ref;
         ps.start_time_ms = now_ms;
         ps.duration_ms = snd.duration_ms;
@@ -3462,9 +3488,6 @@ struct UiInputManager {
     bool hd_font_mode = true;  // true = native window-resolution HD smooth font (default), false = 12px pixel font
     std::string hd_font_name;
     std::string pixel_font_name;
-    bool audio_use_sf2 = true; // true = GM SoundFont wavetable (default when .sf2 available), false = Yamaha MA-5 FM
-    std::string soundfont_name;
-    bool has_cfg_audio_synth = false;
     bool is_fullscreen = false;
     std::string soft_label_left;
     std::string soft_label_right;
@@ -3759,12 +3782,6 @@ struct UiInputManager {
                 g_ft.select_font_by_name(false, pixel_font_name);
             }
         }
-        if (g_audio.sf2_initialized) {
-            if (has_cfg_audio_synth) {
-                g_audio.select_synth_from_config(audio_use_sf2, soundfont_name);
-            }
-            g_audio.apply_cli_synth_override();
-        }
         if (has_cli_pvp_bo3) {
             pvp_bo3_mode = cli_pvp_bo3;
         }
@@ -3824,13 +3841,6 @@ struct UiInputManager {
                 hd_font_name = val;
             } else if (key == "pixel_font" && !val.empty()) {
                 pixel_font_name = val;
-            } else if (key == "audio_synth" && !val.empty()) {
-                std::string lv = to_lower_ascii(val);
-                audio_use_sf2 = !(lv == "fm" || lv == "ymu" || lv == "0");
-                has_cfg_audio_synth = true;
-            } else if (key == "soundfont" && !val.empty()) {
-                soundfont_name = val;
-                has_cfg_audio_synth = true;
             } else if (key == "online_mode") {
                 online_mode = (std::atoi(val.c_str()) != 0);
             } else if (key == "server_url" && !val.empty()) {
@@ -3929,8 +3939,6 @@ struct UiInputManager {
         out << "hd_font_mode=" << (hd_font_mode ? 1 : 0) << "\n";
         if (!hd_font_name.empty()) out << "hd_font=" << hd_font_name << "\n";
         if (!pixel_font_name.empty()) out << "pixel_font=" << pixel_font_name << "\n";
-        out << "audio_synth=" << (audio_use_sf2 ? "sf2" : "fm") << "\n";
-        if (!soundfont_name.empty()) out << "soundfont=" << soundfont_name << "\n";
         out << "show_softkey_bar=" << (show_softkey_bar ? 1 : 0) << "\n";
         out << "online_mode=" << (online_mode ? 1 : 0) << "\n";
         out << "server_url=" << server_url << "\n";
@@ -4829,29 +4837,6 @@ struct UiInputManager {
         connect_and_probe_server();
     }
 
-    void cycle_audio_synth(int dir) {
-        int total = g_audio.total_synth_choices();
-        if (total <= 1) {
-            show_toast(tr("未检测到 .sf2 音色库 (可放 .sf2 到 soundfonts/)",
-                          ".sf2音源なし (soundfonts/に配置可能)",
-                          "No .sf2 found (put .sf2 in soundfonts/)"), 130);
-            return;
-        }
-        g_audio.cycle_synth(dir);
-        audio_use_sf2 = g_audio.is_sf2_mode();
-        if (audio_use_sf2) {
-            soundfont_name = g_audio.current_sf2_filename();
-        }
-        has_cfg_audio_synth = true;
-        save_config();
-        std::string dname = g_audio.current_synth_display_name();
-        int pos = g_audio.current_synth_choice_pos() + 1;
-        std::string prefix = audio_use_sf2
-            ? tr("波表音源: ", "SF2音源: ", "SF2 Synth: ")
-            : tr("怀旧音源: ", "FM音源: ", "FM Synth: ");
-        show_toast(prefix + dname + " (" + std::to_string(pos) + "/" + std::to_string(total) + ")", 95);
-    }
-
     void toggle_fps_mode() {
         high_fps_mode = !high_fps_mode;
         save_config();
@@ -5482,8 +5467,6 @@ struct UiInputManager {
                         g_audio.master_volume = std::clamp(g_audio.master_volume + dir * 5, 0, 100);
                     }
                     save_config();
-                } else if (overlay_sel_row == 6) {
-                    cycle_audio_synth(dir);
                 } else if (overlay_sel_row == 7) {
                     toggle_fps_mode();
                 } else if (overlay_sel_row == 8) {
@@ -5539,8 +5522,6 @@ struct UiInputManager {
                         g_audio.muted = !g_audio.muted;
                     }
                     save_config();
-                } else if (overlay_sel_row == 6) {
-                    cycle_audio_synth(1);
                 } else if (overlay_sel_row == 7) {
                     toggle_fps_mode();
                 } else if (overlay_sel_row == 8) {
@@ -6012,19 +5993,8 @@ struct UiInputManager {
                 int vx = std::max(84, std::min(102, 228 - measure_ui_text(vstr)));
                 ui_draw_text(vstr, vx, ry + 12, muted ? 0xFFFF8888u : 0xFF88FFAAu);
             } else if (r == 6) {
-                ui_draw_text(tr("音乐音源", "音源方式", "Audio Synth"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
-                int total = g_audio.total_synth_choices();
-                bool sf2_on = g_audio.is_sf2_mode();
-                std::string dname = g_audio.current_synth_display_name();
-                std::string astr;
-                if (total > 1) {
-                    int pos = g_audio.current_synth_choice_pos() + 1;
-                    astr = "< " + dname + " (" + std::to_string(pos) + "/" + std::to_string(total) + ") >";
-                } else {
-                    astr = dname;
-                }
-                int ax = std::max(78, std::min(84, 228 - measure_ui_text(astr)));
-                ui_draw_text(astr, ax, ry + 12, sf2_on ? 0xFF88FFAAu : 0xFFFFD874u);
+                ui_draw_text(tr("音乐音源", "音源方式", "Audio Backend"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
+                ui_draw_text("MLDPlayer", 146, ry + 12, 0xFF88FFAAu);
             } else if (r == 7) {
                 ui_draw_text(tr("帧率模式", "FPS設定", "Frame Rate"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
                 std::string fstr = high_fps_mode
@@ -7028,19 +6998,6 @@ void set_cli_font_paths(const std::string& pixel_font, const std::string& hd_fon
     if (!hd_font.empty()) g_ft.cli_hd_font_path = hd_font;
 }
 
-void set_cli_audio_synth_mode(int mode) {
-    if (mode == 0 || mode == 1) {
-        g_audio.cli_synth_mode = mode;
-    }
-}
-
-void set_cli_soundfont_path(const std::string& sf2_path) {
-    if (!sf2_path.empty()) {
-        g_audio.cli_sf2_path = sf2_path;
-        if (g_audio.cli_synth_mode < 0) g_audio.cli_synth_mode = 1;
-    }
-}
-
 void set_cli_pvp_bo3(bool v) {
     g_ui.has_cli_pvp_bo3 = true;
     g_ui.cli_pvp_bo3 = v;
@@ -7373,8 +7330,6 @@ bool DojaRuntime::init(const std::string& jar_path, const std::string& sp_path, 
     std::fill(std::begin(fb_pix_text_), std::end(fb_pix_text_), 0u);
 
     g_ft.init(base_dir, asset_dir_);
-    g_audio.init_soundfonts(base_dir, asset_dir_);
-
     // Load ScratchPad (.sp) in memory (Copy-on-Write)
     std::ifstream sp_file(sp_path_, std::ios::binary);
     if (!sp_file) {
