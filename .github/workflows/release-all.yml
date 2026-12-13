@@ -240,18 +240,49 @@ jobs:
             rm -f /tmp/rmexe_assets.bin
           fi
       - name: Build Android Collection APK (when compile-time .jar present)
+        id: android_apk
         run: |
-          if [ -f assets/PoN_jp/bin/PoN.jar ] || [ -f assets/LoN_jp/bin/LoN.jar ]; then
-            BUNDLE_FLAG=""
-            if [ "${{ github.event.inputs.bundle_user_roms }}" = "true" ]; then
-              BUNDLE_FLAG="-PbundleUserRoms=true"
-            fi
-            (cd android && gradle assembleDebug $BUNDLE_FLAG --no-daemon)
-            mkdir -p dist
-            cp android/app/build/outputs/apk/debug/app-debug.apk dist/rmexe-collection-android-arm64.apk
-          else
+          if [ ! -f assets/PoN_jp/bin/PoN.jar ] && [ ! -f assets/LoN_jp/bin/LoN.jar ]; then
             echo "SKIP: No compile-time .jar files present (set RMEXE_ASSETS_URL secret to build full APK)."
+            exit 0
           fi
+          mkdir -p dist
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
+            (cd android && gradle assembleRelease -PbundleUserRoms=false --no-daemon)
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            (cd android && gradle assembleDebug -PbundleUserRoms=${{ inputs.bundle_user_roms == 'true' }} --no-daemon)
+            cp android/app/build/outputs/apk/debug/app-debug.apk dist/rmexe-collection-android-arm64.apk
+          fi
+      - name: Sign and verify the Android release APK
+        if: steps.android_apk.outputs.release == 'true'
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?Missing keystore}" "${ANDROID_KEY_ALIAS:?Missing key alias}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?Missing keystore password}" "${ANDROID_KEY_PASSWORD:?Missing key password}"
+          unsigned=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          apk=dist/rmexe-collection-android-arm64.apk
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          entries=$(unzip -Z1 "$unsigned")
+          if grep -Ei '\.(jar|sp|jam|sav|mld)$' <<< "$entries"; then
+            echo "::error::Unexpected game files in the release APK"
+            exit 1
+          fi
+          keystore=$(mktemp "$RUNNER_TEMP/rmexe.XXXXXXXX")
+          trap 'unlink "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
+          "$signer" sign --ks "$keystore" --ks-type JKS --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$apk" "$unsigned"
+          expected=20a451aae5d165d14943c901f1dcce2f6856e363dd692e8389192e9425fb9f72
+          "$signer" verify --print-certs "$apk" | grep -Fx "Signer #1 certificate SHA-256 digest: $expected"
       - uses: actions/upload-artifact@v4
         if: ${{ hashFiles('dist/rmexe-collection-android-arm64.apk') != '' }}
         with:
@@ -300,7 +331,7 @@ jobs:
   # 6. Publish GitHub Release automatically on `v*` tag pushes
   # =========================================================================
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build-linux, build-windows, build-macos, build-android, build-ios]
     runs-on: ubuntu-24.04
     permissions:
@@ -329,8 +360,12 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
+            notes=(--generate-notes)
+            if [[ -f ".github/release-notes/$TAG.md" ]]; then
+              notes=(--notes-file ".github/release-notes/$TAG.md")
+            fi
             gh release create "$TAG" release-assets/* \
               --title "rmexe-mobile-recomp $TAG" \
-              --generate-notes \
+              "${notes[@]}" \
               $PRERELEASE_FLAG
           fi

@@ -115,7 +115,10 @@ Desktop releases ship the unified **`rmexe_collection`** launcher (plus `rmexe_s
 
 Public mobile releases contain **zero** copyrighted `.jar` / `.sp` files. Launch the app and tap any missing game card, **`IMPORT ROM`** (multi-select `.zip`, `.jar`, or `.sp`), or **`IMPORT FOLDER`** — the app automatically classifies PoN/LoN JP & EN files, extracts `.zip` archives, copies them into app storage, and refreshes the launcher immediately without needing `Android/data` access or a restart:
 
-- **Android** (`rmexe-collection-android-arm64.apk`, currently debug-signed):
+- **Android** (`rmexe-collection-android-arm64.apk`)
+  - **App name** — **MMBN Keitai Collection** (English), **洛克人EXE 翻盖机合集** (Chinese), **ロックマンエグゼ ケータイコレクション** (Japanese).
+  - **Upgrading from v0.2.0 or earlier** — Back up saves outside the app before uninstalling. The old debug signature is incompatible with the new release signature, and uninstalling removes app data.
+  - **Signing** — Pushing a `v*` tag builds a release APK and verifies its signing certificate. Manual workflow runs produce debug APKs for testing.
   - **Recommended**: Tap **`IMPORT ROM`** or **`IMPORT FOLDER`** directly in the launcher (uses system SAF file picker; works on Android 11–15+ with zero storage permissions).
   - **Manual (`adb push` fallback)**:
     ```text

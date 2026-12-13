@@ -5,6 +5,10 @@
 
 ## 已沉淀教训
 
+### [2026-12-13 | Android] 固定发布签名并隔离打包资源
+- **根因**：不同环境的调试证书导致覆盖安装报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。旧版 `Copy` 任务还会在 `src/main/assets` 留下个人构建的 ROM，关闭打包选项后仍可能被带入 APK。
+- **对策**：发布时用固定 JKS 签名并校验证书指纹。将资源同步到独立的构建目录，签名前检查 APK 内容。更换签名前需提醒旧版用户先备份存档。
+
 ### [2026-12-12 | #7] 单机启动也会构造完整的 PvP 状态
 - **根因**：`generated_static_init` 用 `PvpEngineState{}` 重置全局状态。LoN 内嵌的 128 个回滚槽让临时对象超过 2 MiB，在 Windows x64 默认的 1 MiB 栈上触发 `0xC00000FD`。PoN 的回滚槽较小，同一启动路径可以通过。
 - **对策**：在堆上一次分配全部回滚槽，保留固定窗口。Windows 发布构建对可用的双作双区资源执行单机启动测试。Linux 可在子 shell 中用 `(ulimit -s 1024 && ./build/rmexe_collection --game lon --lang en --headless --offline --fast-forward --max-frames 10)` 复测。

@@ -34,6 +34,11 @@ third_party/
 android/.gradle/
 android/build/
 android/local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
 android/app/build/
 android/app/.cxx/
 android/app/src/main/assets/
