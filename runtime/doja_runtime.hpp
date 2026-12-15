@@ -183,7 +183,6 @@ public:
 
     bool init(const std::string& jar_path, const std::string& sp_path, const std::string& jam_path, int scale = 3, const std::string& window_title = "");
     void shutdown();
-    void shutdown_keep_sdl();
     void save_sav_overlay_public() { save_sav_overlay(); }
 
     // Arena / Object allocation
@@ -264,7 +263,9 @@ public:
         pending_tap_ttl_ = 0;
         return true;
     }
+    // Borrow the collection launcher's window and renderer; it owns SDL.
     void attach_external_sdl(void* window, void* renderer) {
+        borrows_launcher_sdl_ = true;
         sdl_window_ = window;
         sdl_renderer_ = renderer;
     }
@@ -418,6 +419,7 @@ private:
     bool headless_ = false;
     bool running_ = true;
     bool shut_down_ = false;
+    bool borrows_launcher_sdl_ = false;
     bool in_modal_ = false;
     int browser_launch_frame_ = -999;
     int frame_count_ = 0;

@@ -145,6 +145,7 @@ def main() -> int:
         if args.check_only:
             return 0
         build_cmake(reconfigure=args.reconfigure)
+        run_step("Runtime tests", ["ctest", "--output-on-failure"], cwd=BUILD_DIR)
         if args.quick:
             run_quick_self_tests()
         else:

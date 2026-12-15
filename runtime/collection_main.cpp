@@ -1093,8 +1093,17 @@ int main(int argc, char** argv) {
         }
     }
 
-    SDL_Window* shared_win = nullptr;
-    SDL_Renderer* shared_ren = nullptr;
+    struct LauncherSDL {
+        SDL_Window* window = nullptr;
+        SDL_Renderer* renderer = nullptr;
+        ~LauncherSDL() {
+            // The menu clears both pointers when it handles its own shutdown.
+            if (!window) return;
+            if (renderer) SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+        }
+    } launcher_sdl;
     bool first_iteration = true;
 
     while (true) {
@@ -1138,7 +1147,7 @@ int main(int argc, char** argv) {
             proceed = first_iteration && found_default;
         } else {
             rescan_fn();
-            proceed = rmexe::run_collection_launcher(titles, pick_title, pick_lang, import_dest_root, rescan_fn, scale, shared_win, shared_ren);
+            proceed = rmexe::run_collection_launcher(titles, pick_title, pick_lang, import_dest_root, rescan_fn, scale, launcher_sdl.window, launcher_sdl.renderer);
         }
         first_iteration = false;
 
@@ -1173,8 +1182,8 @@ int main(int argc, char** argv) {
         bool returned_to_launcher = false;
         {
             rmexe::DojaRuntime rt;
-            if (shared_win && shared_ren) {
-                rt.attach_external_sdl(shared_win, shared_ren);
+            if (launcher_sdl.window && launcher_sdl.renderer) {
+                rt.attach_external_sdl(launcher_sdl.window, launcher_sdl.renderer);
             }
             if (!config_path.empty()) rt.set_config_path(config_path);
             if (!data_dir.empty()) rt.set_data_dir(data_dir);

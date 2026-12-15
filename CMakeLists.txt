@@ -123,6 +123,16 @@ else()
 endif()
 target_link_libraries(test_rom_importer PRIVATE ${RMEXE_ZLIB_LIBS})
 
+# Renderer ownership regression; runs with synthetic data and SDL's dummy drivers.
+add_executable(test_launcher_sdl_lifecycle tests/test_launcher_sdl_lifecycle.cpp)
+target_link_libraries(test_launcher_sdl_lifecycle PRIVATE doja_runtime)
+enable_testing()
+add_test(NAME launcher_sdl_lifecycle COMMAND test_launcher_sdl_lifecycle)
+# A mistaken Quit selection also exits with code 0, before the assertions run.
+set_tests_properties(launcher_sdl_lifecycle PROPERTIES
+    TIMEOUT 15
+    PASS_REGULAR_EXPRESSION "Two launcher returns and standalone cleanup passed")
+
 # Helper macro to register a static recompilation target if its user-supplied JAR is present
 macro(add_doja_recomp_target TARGET_NAME JAR_REL_PATH SP_REL_PATH WIN_TITLE)
     set(JAR_ABS_PATH "${CMAKE_CURRENT_SOURCE_DIR}/${JAR_REL_PATH}")

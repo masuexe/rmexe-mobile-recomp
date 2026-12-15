@@ -59,6 +59,7 @@ jobs:
           cmake --build build -j$(nproc)
           ./build/test_nettai_guard
           ./build/test_rom_importer
+          ctest --test-dir build --output-on-failure
       - name: Run quick PvP self-tests (when ROMs present)
         run: |
           if [ -x build/pon_jp_recomp ] || [ -x build/lon_jp_recomp ]; then
@@ -128,6 +129,8 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$PWD/third_party/SDL2-${{ env.SDL2_VERSION }}/lib/x64;$env:PATH"
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Runtime tests failed ($LASTEXITCODE)" }
           foreach ($rom in 'PoN_jp', 'PoN', 'LoN_jp', 'LoN') {
             $game = $rom.Split('_')[0]
             $lang = if ($rom.EndsWith('_jp')) { 'jp' } else { 'en' }
@@ -184,6 +187,7 @@ jobs:
           cmake --build build -j$(sysctl -n hw.ncpu)
           ./build/test_nettai_guard
           ./build/test_rom_importer
+          ctest --test-dir build --output-on-failure
       - name: Package macOS artifact (no copyrighted .jar/.sp)
         run: |
           mkdir -p dist/rmexe-macos-arm64/assets

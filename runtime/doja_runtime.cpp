@@ -3536,6 +3536,7 @@ struct UiInputManager {
     uint32_t display_buf[240 * 260] = {0};
     int hd_scale = 3;
     std::vector<uint32_t> display_buf_hd;
+    std::vector<uint32_t> uploaded_hd;
 
     UiInputManager() {
         reset_defaults();
@@ -4284,17 +4285,31 @@ struct UiInputManager {
             if (display_buf_hd.size() != need) {
                 display_buf_hd.assign(need, 0xFF000000u);
             }
+            // Most battle rows contain only the game bitmap. Expand them once
+            // and repeat the scanline instead of blending every HD subpixel.
+            static constexpr uint32_t empty_band[240 * 4 * 4]{};
             for (int y = 0; y < 240; ++y) {
                 const uint32_t* fb_row = game_fb + static_cast<size_t>(y) * 240;
+                const size_t offset = static_cast<size_t>(y) * s * hw;
+                if (!game_hd_text || std::memcmp(game_hd_text + offset, empty_band,
+                                                 hw * s * sizeof(uint32_t)) == 0) {
+                    uint32_t* row = display_buf_hd.data() + offset;
+                    for (int x = 0; x < 240; ++x) {
+                        std::fill_n(row + x * s, s, fb_row[x] | 0xFF000000u);
+                    }
+                    for (int sy = 1; sy < s; ++sy) {
+                        std::copy_n(row, hw, row + sy * hw);
+                    }
+                    continue;
+                }
                 for (int sy = 0; sy < s; ++sy) {
-                    int hy = y * s + sy;
-                    uint32_t* dst_row = display_buf_hd.data() + static_cast<size_t>(hy) * hw;
-                    const uint32_t* hdt_row = game_hd_text ? (game_hd_text + static_cast<size_t>(hy) * hw) : nullptr;
+                    uint32_t* dst_row = display_buf_hd.data() + offset + sy * hw;
+                    const uint32_t* hdt_row = game_hd_text + offset + sy * hw;
                     for (int x = 0; x < 240; ++x) {
                         uint32_t bg = fb_row[x];
                         int hx0 = x * s;
                         for (int sx = 0; sx < s; ++sx) {
-                            uint32_t pm = hdt_row ? hdt_row[hx0 + sx] : 0u;
+                            uint32_t pm = hdt_row[hx0 + sx];
                             dst_row[hx0 + sx] = (pm != 0u) ? composite_pm_over_opaque(bg, pm) : (bg | 0xFF000000u);
                         }
                     }
@@ -4388,7 +4403,8 @@ struct UiInputManager {
         }
     }
 
-    void present_sdl_frame(SDL_Renderer* ren, SDL_Texture* tex_pix, SDL_Texture* tex_hd) {
+    void present_sdl_frame(SDL_Renderer* ren, SDL_Texture* tex_pix, SDL_Texture* tex_hd,
+                           bool repeat_subframe = false) {
         if (!ren) return;
         int logical_h = show_softkey_bar ? 260 : 240;
         const bool use_hd = (hd_font_mode && tex_hd && !display_buf_hd.empty());
@@ -4401,7 +4417,17 @@ struct UiInputManager {
             int s = std::clamp(hd_scale, 2, 4);
             src_w = 240 * s;
             src_h = logical_h * s;
-            SDL_UpdateTexture(tex_hd, nullptr, display_buf_hd.data(), src_w * static_cast<int>(sizeof(uint32_t)));
+            // Stationary battle poses often repeat for all four presents. Check
+            // the composed pixels so key highlights, overlays and fades still
+            // update. Always upload on the first present of a new game tick.
+            if (!repeat_subframe || display_buf_hd != uploaded_hd) {
+                if (SDL_UpdateTexture(tex_hd, nullptr, display_buf_hd.data(),
+                                      src_w * static_cast<int>(sizeof(uint32_t))) == 0) {
+                    uploaded_hd.swap(display_buf_hd);
+                } else {
+                    uploaded_hd.clear();
+                }
+            }
         } else {
             SDL_UpdateTexture(tex_pix, nullptr, display_buf, 240 * static_cast<int>(sizeof(uint32_t)));
         }
@@ -6412,6 +6438,19 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
     if (!img_obj.img) return;
     ImageData& img = *img_obj.img;
 
+    // Both games start combat frames with an opaque, unscaled backdrop.
+    // A whole-surface overwrite also erases both previous text layers.
+    if (!img.is_paletted && !img.transparent_enabled && img.pix_text.empty() && img.hd_text.empty() &&
+        flip_mode == 0 && sx == 0 && sy == 0 && base_dx == 0 && base_dy == 0 &&
+        sw == dw && sh == dh && dw == dst.w && dh == dst.h && sw == img.width && sh == img.height &&
+        dst.gfx != img.argb.data() && img.argb.size() == static_cast<size_t>(dw) * dh &&
+        std::all_of(img.argb.begin(), img.argb.end(), [](uint32_t c) { return (c >> 24) == 255; })) {
+        std::copy(img.argb.begin(), img.argb.end(), dst.gfx);
+        if (dst.pix_text) std::fill_n(dst.pix_text, img.argb.size(), 0u);
+        if (dst.hd_text) std::fill_n(dst.hd_text, img.argb.size() * dst.hd_scale * dst.hd_scale, 0u);
+        return;
+    }
+
     const PaletteData* pal = nullptr;
     if (img.is_paletted && img.palette_ref > 0) {
         pal = rt.get(img.palette_ref).pal.get();
@@ -7610,17 +7649,17 @@ bool DojaRuntime::init(const std::string& jar_path, const std::string& sp_path, 
     return true;
 }
 
-void DojaRuntime::shutdown_keep_sdl() {
-    if (!shut_down_) {
-        shut_down_ = true;
-        if (sp_dirty_) save_sav_overlay();
-    }
+void DojaRuntime::shutdown() {
+    if (shut_down_) return;
+    shut_down_ = true;
+    if (sp_dirty_) save_sav_overlay();
     g_http_conns.clear();
     g_interp.reset();
     g_pvp.close_udp();
     g_ui.stop_probe_worker();
     g_ui.close_controllers();
     g_audio.shutdown_sdl_audio();
+    g_ui.uploaded_hd.clear();
     if (sdl_texture_hd_) {
         SDL_DestroyTexture(static_cast<SDL_Texture*>(sdl_texture_hd_));
         sdl_texture_hd_ = nullptr;
@@ -7628,46 +7667,16 @@ void DojaRuntime::shutdown_keep_sdl() {
     if (sdl_texture_) {
         SDL_DestroyTexture(static_cast<SDL_Texture*>(sdl_texture_));
         sdl_texture_ = nullptr;
+    }
+    if (!borrows_launcher_sdl_) {
+        if (sdl_renderer_) SDL_DestroyRenderer(static_cast<SDL_Renderer*>(sdl_renderer_));
+        if (sdl_window_) SDL_DestroyWindow(static_cast<SDL_Window*>(sdl_window_));
+        if (SDL_WasInit(0) != 0) SDL_Quit();
     }
     sdl_renderer_ = nullptr;
     sdl_window_ = nullptr;
     if (g_runtime == this) {
         g_runtime = nullptr;
-    }
-}
-
-void DojaRuntime::shutdown() {
-    if (!shut_down_) {
-        shut_down_ = true;
-        if (sp_dirty_) save_sav_overlay();
-    }
-    g_http_conns.clear();
-    g_interp.reset();
-    g_pvp.close_udp();
-    g_ui.stop_probe_worker();
-    g_ui.close_controllers();
-    g_audio.shutdown_sdl_audio();
-    if (sdl_texture_hd_) {
-        SDL_DestroyTexture(static_cast<SDL_Texture*>(sdl_texture_hd_));
-        sdl_texture_hd_ = nullptr;
-    }
-    if (sdl_texture_) {
-        SDL_DestroyTexture(static_cast<SDL_Texture*>(sdl_texture_));
-        sdl_texture_ = nullptr;
-    }
-    if (sdl_renderer_) {
-        SDL_DestroyRenderer(static_cast<SDL_Renderer*>(sdl_renderer_));
-        sdl_renderer_ = nullptr;
-    }
-    if (sdl_window_) {
-        SDL_DestroyWindow(static_cast<SDL_Window*>(sdl_window_));
-        sdl_window_ = nullptr;
-    }
-    if (g_runtime == this) {
-        g_runtime = nullptr;
-    }
-    if (SDL_WasInit(0) != 0) {
-        SDL_Quit();
     }
 }
 
@@ -7678,6 +7687,8 @@ namespace {
         g_ui.save_config();
     }
     rt.shutdown();
+    // This exits the whole process, not just a game borrowing launcher SDL.
+    if (SDL_WasInit(0) != 0) SDL_Quit();
     std::exit(code);
 }
 
@@ -8368,7 +8379,7 @@ void DojaRuntime::poll_events() {
         g_ui.save_config();
         save_sav_overlay();
         g_ui.prepare_for_launcher_return();
-        shutdown_keep_sdl();
+        shutdown();
         throw ReturnToLauncherException{};
     };
 
@@ -8447,6 +8458,9 @@ void DojaRuntime::poll_events() {
 
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_RENDER_DEVICE_RESET || ev.type == SDL_RENDER_TARGETS_RESET) {
+            g_ui.uploaded_hd.clear();
+        }
         if (g_ui.overlay_open) {
             bool quit_req = false;
             g_ui.handle_overlay_event(
@@ -8955,7 +8969,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
                     g_ui.present_sdl_frame(
                         static_cast<SDL_Renderer*>(sdl_renderer_),
                         static_cast<SDL_Texture*>(sdl_texture_),
-                        static_cast<SDL_Texture*>(sdl_texture_hd_)
+                        static_cast<SDL_Texture*>(sdl_texture_hd_),
+                        !g_interp.any_motion
                     );
                     return Slot(0);
                 }
