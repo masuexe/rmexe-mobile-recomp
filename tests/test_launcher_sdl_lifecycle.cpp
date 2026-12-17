@@ -87,7 +87,8 @@ int main() {
                 "could not write synthetic scratchpad");
 
         require(SDL_Init(SDL_INIT_VIDEO) == 0, "could not start dummy SDL video");
-        auto* window = SDL_CreateWindow("launcher", 0, 0, 240, 260, SDL_WINDOW_HIDDEN);
+        // Start at the 3x readback size. Hidden dummy windows may defer a resize.
+        auto* window = SDL_CreateWindow("launcher", 0, 0, 240 * 3, 260 * 3, SDL_WINDOW_HIDDEN);
         require(window != nullptr, "could not create launcher window");
         auto* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
         require(renderer != nullptr, "could not create launcher renderer");
