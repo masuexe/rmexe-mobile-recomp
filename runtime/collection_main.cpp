@@ -903,6 +903,7 @@ int main(int argc, char** argv) {
         else if (arg == "--name" && i + 1 < argc) rmexe::set_player_identity("", argv[++i]);
         else if (arg == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
         else if (arg == "--fps" && i + 1 < argc) { fps = std::max(15, std::atoi(argv[++i])); rmexe::set_cli_fps_override(fps); }
+        else if (arg == "--show-fps") rmexe::set_cli_show_fps(true);
         else if (arg == "--font-mode" && i + 1 < argc) {
             std::string fm = rmexe::to_lower_ascii(argv[++i]);
             if (fm == "pixel" || fm == "12px" || fm == "0" || fm == "pix") rmexe::set_cli_font_mode(0);
@@ -943,6 +944,7 @@ int main(int argc, char** argv) {
                       << "  --lang <zh|jp|en>     Select language (syncs both game & UI)\n"
                       << "  --scale <int>         Window scale factor (default: 3 -> 720x780)\n"
                       << "  --fps <int>           Target render FPS (default: 60)\n"
+                      << "  --show-fps            Show on-screen FPS and frame-pacing overlay\n"
                       << "  --server <host:port>  Connect to rmexe_server\n"
                       << "  --offline             Use built-in offline Capcom i-mode simulation\n"
                       << "  --name <nick>         Override player nickname\n"

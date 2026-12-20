@@ -388,6 +388,14 @@ private:
     std::string data_dir_;
     std::string asset_dir_;
     const GameModule* game_module_ = nullptr;
+    std::vector<uint8_t> jar_bytes_;
+    struct JarZipEntry {
+        size_t data_start = 0;
+        uint16_t method = 0;
+        uint32_t comp_size = 0;
+        uint32_t uncomp_size = 0;
+    };
+    std::vector<std::pair<std::string, JarZipEntry>> jar_index_;
     std::vector<uint8_t> sp_data_;
     size_t sp_header_offset_ = 0;
     bool is_lon_ = false;
@@ -411,6 +419,8 @@ private:
     uint32_t framebuffer_[240 * 240] = {0};
     uint32_t fb_pix_text_[240 * 240] = {0};
     std::vector<uint32_t> fb_hd_text_;
+    uint8_t fb_hd_dirty_rows_[240] = {0};
+    bool fb_hd_any_dirty_ = false;
     bool graphics_locked_ = false;
     int32_t keypad_state_ = 0;
     int target_render_fps_ = 60;

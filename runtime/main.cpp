@@ -136,6 +136,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--fps" && i + 1 < argc) {
             fps = std::max(15, std::atoi(argv[++i]));
             rmexe::set_cli_fps_override(fps);
+        } else if (arg == "--show-fps") {
+            rmexe::set_cli_show_fps(true);
         } else if (arg == "--lang" && i + 1 < argc) {
             rmexe::set_cli_lang_mode(argv[++i]);
         } else if (arg == "--translation" && i + 1 < argc) {
@@ -226,6 +228,7 @@ int main(int argc, char** argv) {
                       << "  --name <nick>         Override player nickname   (up to 12 ASCII chars)\n"
                       << "  --scale <int>         Window scale factor (default: 3 -> 720x780)\n"
                       << "  --fps <int>           Target render FPS (default: 60)\n"
+                      << "  --show-fps            Show on-screen FPS and frame-pacing overlay\n"
                       << "  --lang <mode>         Language overlay mode (JP ROM): auto, zh, orig (jp)\n"
                       << "  --translation <path>  Path to Chinese translation JSON file\n"
                       << "  --font-mode <mode>    Font rendering mode: hd (default), pixel\n"

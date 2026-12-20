@@ -48,6 +48,7 @@
 #include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -1227,6 +1228,17 @@ std::string codepoints_to_utf8(const std::vector<uint32_t>& cps, size_t start, s
 // ============================================================================
 // Self-contained ZIP / JarInflater extractor using zlib
 // ============================================================================
+inline uint16_t read_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
 bool extract_zip_entry(const uint8_t* zip_data, size_t zip_size, const std::string& target_name, std::vector<uint8_t>& out) {
     std::string clean_target = target_name;
     while (!clean_target.empty() && clean_target[0] == '/') {
@@ -1243,12 +1255,12 @@ bool extract_zip_entry(const uint8_t* zip_data, size_t zip_size, const std::stri
         if (sig2 != 3 || sig3 != 4) {
             break; // Reached central directory
         }
-        uint16_t flags = *reinterpret_cast<const uint16_t*>(zip_data + pos + 6);
-        uint16_t method = *reinterpret_cast<const uint16_t*>(zip_data + pos + 8);
-        uint32_t comp_size = *reinterpret_cast<const uint32_t*>(zip_data + pos + 18);
-        uint32_t uncomp_size = *reinterpret_cast<const uint32_t*>(zip_data + pos + 22);
-        uint16_t name_len = *reinterpret_cast<const uint16_t*>(zip_data + pos + 26);
-        uint16_t extra_len = *reinterpret_cast<const uint16_t*>(zip_data + pos + 28);
+        uint16_t flags = read_le16(zip_data + pos + 6);
+        uint16_t method = read_le16(zip_data + pos + 8);
+        uint32_t comp_size = read_le32(zip_data + pos + 18);
+        uint32_t uncomp_size = read_le32(zip_data + pos + 22);
+        uint16_t name_len = read_le16(zip_data + pos + 26);
+        uint16_t extra_len = read_le16(zip_data + pos + 28);
 
         std::string entry_name(reinterpret_cast<const char*>(zip_data + pos + 30), name_len);
         size_t data_start = pos + 30 + name_len + extra_len;
@@ -1258,14 +1270,14 @@ bool extract_zip_entry(const uint8_t* zip_data, size_t zip_size, const std::stri
             // Find central directory entry for this file
             for (size_t cpos = data_start; cpos + 46 <= zip_size; ++cpos) {
                 if (zip_data[cpos] == 'P' && zip_data[cpos + 1] == 'K' && zip_data[cpos + 2] == 1 && zip_data[cpos + 3] == 2) {
-                    uint16_t cname_len = *reinterpret_cast<const uint16_t*>(zip_data + cpos + 28);
-                    uint16_t cextra_len = *reinterpret_cast<const uint16_t*>(zip_data + cpos + 30);
-                    uint16_t ccomment_len = *reinterpret_cast<const uint16_t*>(zip_data + cpos + 32);
+                    uint16_t cname_len = read_le16(zip_data + cpos + 28);
+                    uint16_t cextra_len = read_le16(zip_data + cpos + 30);
+                    uint16_t ccomment_len = read_le16(zip_data + cpos + 32);
                     if (cpos + 46 + cname_len <= zip_size) {
                         std::string cname(reinterpret_cast<const char*>(zip_data + cpos + 46), cname_len);
                         if (cname == entry_name) {
-                            comp_size = *reinterpret_cast<const uint32_t*>(zip_data + cpos + 20);
-                            uncomp_size = *reinterpret_cast<const uint32_t*>(zip_data + cpos + 24);
+                            comp_size = read_le32(zip_data + cpos + 20);
+                            uncomp_size = read_le32(zip_data + cpos + 24);
                             break;
                         }
                     }
@@ -1562,6 +1574,7 @@ struct MldSound {
     size_t loop_end_frame = 0;
     bool has_loop = false;
     bool synthesized = false;
+    bool synth_queued = false;
     uint32_t synth_gen = 0;
     int32_t duration_ms = 250;
 };
@@ -1581,8 +1594,10 @@ struct MldAudioEngine {
         size_t frame_pos = 0;
         int volume = 100;
         bool playing = false;
+        bool waiting_synth = false;
         bool loop = false;
         Ref active_presenter = 0;
+        int64_t queued_time_ms = 0;
         int64_t start_time_ms = 0;
         int32_t duration_ms = 0;
     };
@@ -1605,6 +1620,14 @@ struct MldAudioEngine {
     tsf* loaded_sf2 = nullptr;
     int loaded_sf2_idx = -2;
     uint32_t current_synth_gen = 1;
+
+    // Background MLD synthesis worker so first-time BGM/SE rendering never stalls the main game thread
+    std::mutex synth_mtx;
+    std::condition_variable synth_cv;
+    std::thread synth_thread;
+    bool synth_stop = false;
+    std::deque<std::pair<int, uint32_t>> synth_hi_q;
+    std::deque<std::pair<int, uint32_t>> synth_lo_q;
 
     void init_soundfonts(const std::string& base_dir, const std::string& extra_asset_dir = "") {
         std::lock_guard<std::mutex> lk(sf2_mtx);
@@ -1777,6 +1800,148 @@ struct MldAudioEngine {
         tsf_close(copy);
     }
 
+    void ensure_synth_worker_locked() {
+        if (synth_thread.joinable()) return;
+        synth_stop = false;
+        synth_thread = std::thread([this]() {
+            tsf* worker_sf2 = nullptr;
+            int worker_sf2_idx = -2;
+            auto sync_worker_sf2 = [&]() {
+                int want_idx = -1;
+                std::string want_path;
+                {
+                    std::lock_guard<std::mutex> lk(sf2_mtx);
+                    want_idx = (active_sf2_idx >= 0 && active_sf2_idx < static_cast<int>(sf2_list.size()))
+                        ? active_sf2_idx : -1;
+                    if (want_idx >= 0) {
+                        want_path = sf2_list[static_cast<size_t>(want_idx)].path;
+                    }
+                }
+                if (want_idx == worker_sf2_idx) return;
+                if (worker_sf2 != nullptr) {
+                    tsf_close(worker_sf2);
+                    worker_sf2 = nullptr;
+                }
+                worker_sf2_idx = want_idx;
+                if (want_idx >= 0 && !want_path.empty()) {
+                    worker_sf2 = tsf_load_filename(want_path.c_str());
+                    if (!worker_sf2) {
+                        std::cerr << "Warning: failed to load SoundFont " << want_path << "; falling back to Yamaha FM.\n";
+                    }
+                }
+            };
+
+            for (;;) {
+                std::pair<int, uint32_t> job{-1, 0};
+                {
+                    std::unique_lock<std::mutex> lk(synth_mtx);
+                    synth_cv.wait(lk, [this]() {
+                        return synth_stop || !synth_hi_q.empty() || !synth_lo_q.empty();
+                    });
+                    if (synth_stop) break;
+                    if (!synth_hi_q.empty()) {
+                        job = synth_hi_q.front();
+                        synth_hi_q.pop_front();
+                    } else {
+                        job = synth_lo_q.front();
+                        synth_lo_q.pop_front();
+                    }
+                }
+
+                int sid = job.first;
+                uint32_t target_gen = job.second;
+                std::shared_ptr<MldSound> snd_ptr;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (current_synth_gen != target_gen) continue;
+                    if (sid < 0 || static_cast<size_t>(sid) >= sounds.size()) continue;
+                    snd_ptr = sounds[static_cast<size_t>(sid)];
+                    if (!snd_ptr || snd_ptr->raw_mld.empty()) continue;
+                    if (snd_ptr->synthesized && snd_ptr->synth_gen == target_gen) {
+                        snd_ptr->synth_queued = false;
+                        continue;
+                    }
+                }
+
+                sync_worker_sf2();
+                MldSound tmp;
+                tmp.raw_mld = snd_ptr->raw_mld;
+                synthesize_mld_impl(tmp, true, worker_sf2);
+
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    snd_ptr->synth_queued = false;
+                    if (current_synth_gen == target_gen) {
+                        snd_ptr->pcm = std::move(tmp.pcm);
+                        snd_ptr->total_frames = tmp.total_frames;
+                        snd_ptr->loop_start_frame = tmp.loop_start_frame;
+                        snd_ptr->loop_end_frame = tmp.loop_end_frame;
+                        snd_ptr->has_loop = tmp.has_loop;
+                        snd_ptr->duration_ms = tmp.duration_ms;
+                        snd_ptr->synth_gen = target_gen;
+                        snd_ptr->synthesized = true;
+                        for (int p = 0; p < NUM_PORTS; ++p) {
+                            if (ports[p].playing && ports[p].sound_id == sid) {
+                                if (snd_ptr->total_frames == 0) {
+                                    ports[p].playing = false;
+                                    ports[p].waiting_synth = false;
+                                } else {
+                                    if (ports[p].waiting_synth) {
+                                        ports[p].waiting_synth = false;
+                                        ports[p].frame_pos = 0;
+                                        ports[p].start_time_ms = 0; // Armed: start duration clock once PCM begins
+                                        ports[p].duration_ms = snd_ptr->duration_ms;
+                                    } else if (ports[p].frame_pos >= snd_ptr->total_frames) {
+                                        ports[p].frame_pos = snd_ptr->has_loop ? snd_ptr->loop_start_frame : 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (worker_sf2 != nullptr) {
+                tsf_close(worker_sf2);
+                worker_sf2 = nullptr;
+            }
+        });
+    }
+
+    void stop_synth_worker() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(synth_mtx);
+            synth_stop = true;
+            synth_hi_q.clear();
+            synth_lo_q.clear();
+            synth_cv.notify_all();
+            if (synth_thread.joinable()) {
+                to_join = std::move(synth_thread);
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+    }
+
+    void enqueue_synth(int sound_id, uint32_t gen, bool high_priority, bool front_urgent = false) {
+        if (dev_id == 0 || sound_id < 0) return;
+        std::lock_guard<std::mutex> lk(synth_mtx);
+        if (synth_stop) return;
+        ensure_synth_worker_locked();
+        if (high_priority) {
+            if (front_urgent) {
+                synth_hi_q.emplace_front(sound_id, gen);
+            } else {
+                synth_hi_q.emplace_back(sound_id, gen);
+            }
+        } else {
+            synth_lo_q.emplace_back(sound_id, gen);
+        }
+        synth_cv.notify_one();
+    }
+
     void invalidate_and_hot_resynth() {
         uint32_t new_gen = 0;
         std::vector<int> active_sound_ids;
@@ -1796,6 +1961,7 @@ struct MldAudioEngine {
             for (size_t i = 0; i < sounds.size(); ++i) {
                 if (!sounds[i] || sounds[i]->raw_mld.empty()) continue;
                 bool is_active = std::find(active_sound_ids.begin(), active_sound_ids.end(), static_cast<int>(i)) != active_sound_ids.end();
+                sounds[i]->synth_queued = false;
                 if (!is_active) {
                     sounds[i]->synthesized = false;
                     sounds[i]->pcm.clear();
@@ -1803,41 +1969,16 @@ struct MldAudioEngine {
                 }
             }
         }
+        {
+            std::lock_guard<std::mutex> lk(synth_mtx);
+            synth_hi_q.clear();
+            synth_lo_q.clear();
+        }
         if (dev_id == 0 || active_sound_ids.empty()) return;
 
-        tsf* sf2_copy = acquire_sf2_copy();
         for (int sid : active_sound_ids) {
-            std::shared_ptr<MldSound> snd_ptr;
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-                if (sid >= 0 && static_cast<size_t>(sid) < sounds.size()) {
-                    snd_ptr = sounds[static_cast<size_t>(sid)];
-                }
-            }
-            if (!snd_ptr || snd_ptr->raw_mld.empty()) continue;
-            MldSound tmp;
-            tmp.raw_mld = snd_ptr->raw_mld;
-            synthesize_mld_impl(tmp, true, sf2_copy);
-            std::lock_guard<std::mutex> lk(mtx);
-            if (current_synth_gen == new_gen) {
-                snd_ptr->pcm = std::move(tmp.pcm);
-                snd_ptr->total_frames = tmp.total_frames;
-                snd_ptr->loop_start_frame = tmp.loop_start_frame;
-                snd_ptr->loop_end_frame = tmp.loop_end_frame;
-                snd_ptr->has_loop = tmp.has_loop;
-                snd_ptr->duration_ms = tmp.duration_ms;
-                snd_ptr->synth_gen = new_gen;
-                snd_ptr->synthesized = true;
-                for (int p = 0; p < NUM_PORTS; ++p) {
-                    if (ports[p].playing && ports[p].sound_id == sid && snd_ptr->total_frames > 0) {
-                        if (ports[p].frame_pos >= snd_ptr->total_frames) {
-                            ports[p].frame_pos = snd_ptr->has_loop ? snd_ptr->loop_start_frame : 0;
-                        }
-                    }
-                }
-            }
+            enqueue_synth(sid, new_gen, true);
         }
-        release_sf2_copy(sf2_copy);
     }
 
     void cycle_synth(int dir) {
@@ -1854,6 +1995,10 @@ struct MldAudioEngine {
 
     void init_sdl_audio() {
         if (dev_id != 0) return;
+        {
+            std::lock_guard<std::mutex> lk(synth_mtx);
+            synth_stop = false;
+        }
         SDL_AudioSpec want{}, have{};
         want.freq = SAMPLE_RATE;
         want.format = AUDIO_S16SYS;
@@ -1885,6 +2030,7 @@ struct MldAudioEngine {
             SDL_CloseAudioDevice(dev_id);
             dev_id = 0;
         }
+        stop_synth_worker();
         std::lock_guard<std::mutex> lk(mtx);
         for (int i = 0; i < NUM_PORTS; ++i) {
             ports[i] = PortState{};
@@ -1909,7 +2055,11 @@ struct MldAudioEngine {
                     continue;
                 }
                 const MldSound& snd = *self->sounds[ps.sound_id];
-                if (!snd.synthesized || snd.total_frames == 0 || snd.pcm.size() < snd.total_frames * 2) {
+                if (!snd.synthesized) {
+                    // Still rendering in background worker; keep port armed until PCM arrives.
+                    continue;
+                }
+                if (snd.total_frames == 0 || snd.pcm.size() < snd.total_frames * 2) {
                     ps.playing = false;
                     continue;
                 }
@@ -2088,18 +2238,31 @@ struct MldAudioEngine {
     int load_mld(const uint8_t* data, size_t size) {
         if (size >= 10 && std::memcmp(data, "melo", 4) == 0) {
             uint64_t h = hash_mld_bytes(data, size);
-            std::lock_guard<std::mutex> lk(mtx);
-            auto it = mld_cache.find(h);
-            if (it != mld_cache.end()) {
-                return it->second;
+            int id = -1;
+            uint32_t gen = 0;
+            bool should_prewarm = false;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                auto it = mld_cache.find(h);
+                if (it != mld_cache.end()) {
+                    return it->second;
+                }
+                auto snd = std::make_shared<MldSound>();
+                snd->raw_mld.assign(data, data + size);
+                // Fast 0.01ms metadata scan for duration_ms & has_loop; PCM renders asynchronously.
+                synthesize_mld_impl(*snd, false, nullptr);
+                id = static_cast<int>(sounds.size());
+                gen = current_synth_gen;
+                if (dev_id != 0) {
+                    snd->synth_queued = true;
+                    should_prewarm = true;
+                }
+                sounds.push_back(std::move(snd));
+                mld_cache[h] = id;
             }
-            auto snd = std::make_shared<MldSound>();
-            snd->raw_mld.assign(data, data + size);
-            // Fast 0.01ms metadata scan for duration_ms & has_loop (PCM synthesized lazily on first play)
-            synthesize_mld_impl(*snd, false, nullptr);
-            int id = static_cast<int>(sounds.size());
-            sounds.push_back(std::move(snd));
-            mld_cache[h] = id;
+            if (should_prewarm) {
+                enqueue_synth(id, gen, false);
+            }
             return id;
         }
         auto snd = std::make_shared<MldSound>();
@@ -3196,46 +3359,35 @@ struct MldAudioEngine {
 
     void play_port(int port, int sound_id, int volume, Ref presenter_ref, int64_t now_ms) {
         if (port < 0 || port >= NUM_PORTS) return;
-        std::shared_ptr<MldSound> snd_ptr;
-        bool need_synth = false;
+        bool need_hi_synth = false;
+        bool is_short_se = false;
         uint32_t target_gen = 0;
         {
             std::lock_guard<std::mutex> lk(mtx);
             if (sound_id < 0 || static_cast<size_t>(sound_id) >= sounds.size()) return;
-            snd_ptr = sounds[sound_id];
+            auto& snd_ptr = sounds[static_cast<size_t>(sound_id)];
             target_gen = current_synth_gen;
-            need_synth = (dev_id != 0 && (!snd_ptr->synthesized || snd_ptr->synth_gen != target_gen));
-        }
-        if (need_synth && snd_ptr) {
-            // Synthesize outside audio callback lock so active ports never stutter
-            tsf* sf2_copy = acquire_sf2_copy();
-            MldSound tmp;
-            tmp.raw_mld = snd_ptr->raw_mld;
-            synthesize_mld_impl(tmp, true, sf2_copy);
-            release_sf2_copy(sf2_copy);
-            std::lock_guard<std::mutex> lk(mtx);
-            if (current_synth_gen == target_gen && (!snd_ptr->synthesized || snd_ptr->synth_gen != target_gen)) {
-                snd_ptr->pcm = std::move(tmp.pcm);
-                snd_ptr->total_frames = tmp.total_frames;
-                snd_ptr->loop_start_frame = tmp.loop_start_frame;
-                snd_ptr->loop_end_frame = tmp.loop_end_frame;
-                snd_ptr->has_loop = tmp.has_loop;
-                snd_ptr->duration_ms = tmp.duration_ms;
-                snd_ptr->synth_gen = target_gen;
-                snd_ptr->synthesized = true;
+            if (dev_id != 0 && (!snd_ptr->synthesized || snd_ptr->synth_gen != target_gen)) {
+                snd_ptr->synth_queued = true;
+                need_hi_synth = true;
+                is_short_se = (port != 0 || !snd_ptr->has_loop);
             }
+            const MldSound& snd = *snd_ptr;
+            PortState& ps = ports[port];
+            ps.sound_id = sound_id;
+            ps.frame_pos = 0;
+            ps.volume = std::clamp(volume, 0, 100);
+            ps.playing = true;
+            ps.waiting_synth = need_hi_synth && !snd.synthesized;
+            ps.loop = (port == 0 && snd.has_loop);
+            ps.active_presenter = presenter_ref;
+            ps.queued_time_ms = now_ms;
+            ps.start_time_ms = ps.waiting_synth ? 0 : now_ms;
+            ps.duration_ms = snd.duration_ms;
         }
-        std::lock_guard<std::mutex> lk(mtx);
-        const MldSound& snd = *snd_ptr;
-        PortState& ps = ports[port];
-        ps.sound_id = sound_id;
-        ps.frame_pos = 0;
-        ps.volume = std::clamp(volume, 0, 100);
-        ps.playing = true;
-        ps.loop = (port == 0 && snd.has_loop);
-        ps.active_presenter = presenter_ref;
-        ps.start_time_ms = now_ms;
-        ps.duration_ms = snd.duration_ms;
+        if (need_hi_synth) {
+            enqueue_synth(sound_id, target_gen, true, is_short_se);
+        }
     }
 
     void stop_port(int port, Ref presenter_ref) {
@@ -3244,6 +3396,7 @@ struct MldAudioEngine {
         PortState& ps = ports[port];
         if (ps.active_presenter == presenter_ref) {
             ps.playing = false;
+            ps.waiting_synth = false;
             ps.frame_pos = 0;
         }
     }
@@ -3263,6 +3416,17 @@ struct MldAudioEngine {
         PortState& ps = ports[port];
         if (!ps.playing || ps.active_presenter != presenter_ref) {
             return 0;
+        }
+        if (ps.waiting_synth) {
+            if (now_ms - ps.queued_time_ms >= 5000) {
+                ps.playing = false;
+                ps.waiting_synth = false;
+                return 0;
+            }
+            return 1;
+        }
+        if (ps.start_time_ms == 0) {
+            ps.start_time_ms = now_ms;
         }
         int64_t elapsed = std::max<int64_t>(1, now_ms - ps.start_time_ms);
         if (!ps.loop && elapsed >= ps.duration_ms) {
@@ -3453,12 +3617,112 @@ static bool parse_raw_save_payload(const uint8_t* payload, size_t len, bool is_l
     return true;
 }
 
+struct FpsOverlayTracker {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point window_start{};
+    Clock::time_point last_tick_tp{};
+    bool has_window = false;
+    bool has_last_tick = false;
+    int present_count = 0;
+    int logic_count = 0;
+    double max_tick_ms = 0.0;
+    double cur_display_fps = 0.0;
+    double cur_logic_hz = 0.0;
+    double cur_max_tick_ms = 0.0;
+    uint32_t text_gen = 0;
+    std::string cached_text;
+    uint32_t cached_color = 0xFF88FFAAu;
+
+    void reset() {
+        has_window = false;
+        has_last_tick = false;
+        present_count = 0;
+        logic_count = 0;
+        max_tick_ms = 0.0;
+        cur_display_fps = 0.0;
+        cur_logic_hz = 0.0;
+        cur_max_tick_ms = 0.0;
+        cached_text.clear();
+        cached_color = 0xFF88FFAAu;
+        ++text_gen;
+    }
+
+    void pause_break() {
+        has_window = false;
+        has_last_tick = false;
+        present_count = 0;
+        logic_count = 0;
+        max_tick_ms = 0.0;
+    }
+
+    void on_logic_tick(Clock::time_point now) {
+        if (!has_window) {
+            window_start = now;
+            has_window = true;
+        }
+        if (has_last_tick) {
+            double dt_ms = std::chrono::duration<double, std::milli>(now - last_tick_tp).count();
+            if (dt_ms > max_tick_ms) max_tick_ms = dt_ms;
+        }
+        last_tick_tp = now;
+        has_last_tick = true;
+        ++logic_count;
+    }
+
+    void on_present(Clock::time_point now, bool high_fps_mode) {
+        if (!has_window) {
+            window_start = now;
+            has_window = true;
+        }
+        ++present_count;
+        double elapsed_ms = std::chrono::duration<double, std::milli>(now - window_start).count();
+        if (elapsed_ms >= 250.0) {
+            double sec = elapsed_ms / 1000.0;
+            cur_display_fps = static_cast<double>(present_count) / sec;
+            cur_logic_hz = static_cast<double>(logic_count) / sec;
+            cur_max_tick_ms = max_tick_ms;
+            window_start = now;
+            present_count = 0;
+            logic_count = 0;
+            max_tick_ms = 0.0;
+
+            int disp_i = static_cast<int>(std::lround(cur_display_fps));
+            int logic_i = static_cast<int>(std::lround(cur_logic_hz));
+            int max_i = static_cast<int>(std::lround(cur_max_tick_ms));
+            char buf[48];
+            if (max_i > 0) {
+                std::snprintf(buf, sizeof(buf), "%dFPS %dHz %dms", disp_i, logic_i, max_i);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%dFPS %dHz", disp_i, logic_i);
+            }
+            double target_fps = high_fps_mode ? 60.0 : 16.0;
+            uint32_t col = 0xFF88FFAAu;
+            if (cur_display_fps < target_fps * 0.70 || cur_max_tick_ms >= 95.0) {
+                col = 0xFFFF7070u;
+            } else if (cur_display_fps < target_fps * 0.88 || cur_max_tick_ms >= 75.0) {
+                col = 0xFFFFD866u;
+            }
+            if (cached_text != buf || cached_color != col) {
+                cached_text = buf;
+                cached_color = col;
+                ++text_gen;
+            }
+        }
+    }
+
+    const std::string& display_text() const {
+        static const std::string kWarmup = "--FPS --Hz";
+        return cached_text.empty() ? kWarmup : cached_text;
+    }
+};
+
 struct UiInputManager {
     std::string config_path = "controls.cfg";
     std::string asset_dir;
     std::string data_dir;
     bool show_softkey_bar = true;
     bool high_fps_mode = true; // true = 60 FPS smooth interpolation, false = 15 FPS original flip-phone rate
+    bool show_fps_overlay = false;
     bool hd_font_mode = true;  // true = native window-resolution HD smooth font (default), false = 12px pixel font
     std::string hd_font_name;
     std::string pixel_font_name;
@@ -3488,6 +3752,8 @@ struct UiInputManager {
     bool cli_online_mode = false;
     bool has_cli_fps_override = false;
     bool cli_high_fps_mode = true;
+    bool has_cli_show_fps = false;
+    bool cli_show_fps = false;
     bool has_cli_font_mode = false;
     bool cli_hd_font_mode = true;
     bool has_cli_pvp_bo3 = false;
@@ -3537,6 +3803,9 @@ struct UiInputManager {
     int hd_scale = 3;
     std::vector<uint32_t> display_buf_hd;
     std::vector<uint32_t> uploaded_hd;
+    bool uploaded_pix_valid = false;
+    uint64_t uploaded_scene_sig = 0;
+    FpsOverlayTracker fps_tracker;
 
     UiInputManager() {
         reset_defaults();
@@ -3749,6 +4018,9 @@ struct UiInputManager {
         if (has_cli_fps_override) {
             high_fps_mode = cli_high_fps_mode;
         }
+        if (has_cli_show_fps) {
+            show_fps_overlay = cli_show_fps;
+        }
         if (has_cli_font_mode) {
             hd_font_mode = cli_hd_font_mode;
         }
@@ -3819,6 +4091,8 @@ struct UiInputManager {
                 show_softkey_bar = (std::atoi(val.c_str()) != 0);
             } else if (key == "high_fps_mode") {
                 high_fps_mode = (std::atoi(val.c_str()) != 0);
+            } else if (key == "show_fps_overlay") {
+                show_fps_overlay = (std::atoi(val.c_str()) != 0);
             } else if (key == "hd_font_mode") {
                 hd_font_mode = (std::atoi(val.c_str()) != 0);
             } else if (key == "hd_font" && !val.empty()) {
@@ -3927,6 +4201,7 @@ struct UiInputManager {
         out << "master_volume=" << master_vol << "\n";
         out << "muted=" << (is_muted ? 1 : 0) << "\n";
         out << "high_fps_mode=" << (high_fps_mode ? 1 : 0) << "\n";
+        out << "show_fps_overlay=" << (show_fps_overlay ? 1 : 0) << "\n";
         out << "hd_font_mode=" << (hd_font_mode ? 1 : 0) << "\n";
         if (!hd_font_name.empty()) out << "hd_font=" << hd_font_name << "\n";
         if (!pixel_font_name.empty()) out << "pixel_font=" << pixel_font_name << "\n";
@@ -4057,7 +4332,8 @@ struct UiInputManager {
 
     static void render_glyphs_to_buf(uint32_t* buf, int bw, int bh,
                                      const std::string& utf8, int pen_x, int baseline_y,
-                                     uint32_t color, bool is_pm, int hd_scale) {
+                                     uint32_t color, bool is_pm, int hd_scale,
+                                     uint8_t* dirty_rows_240 = nullptr, bool* any_dirty_out = nullptr) {
         if (!buf || bw <= 0 || bh <= 0) return;
         auto cps = utf8_to_codepoints(utf8);
         uint32_t a_col = (color >> 24) & 0xFFu;
@@ -4076,6 +4352,7 @@ struct UiInputManager {
                     for (int ry = 0; ry < gl->rows; ++ry) {
                         int dy = baseline_y + gl->yoff + ry;
                         if (dy < 0 || dy >= bh) continue;
+                        bool row_wrote = false;
                         for (int rx = 0; rx < gl->width; ++rx) {
                             int dx = pen_x + gl->xoff + rx;
                             if (dx < 0 || dx >= bw) continue;
@@ -4088,9 +4365,11 @@ struct UiInputManager {
                             if (is_pm) {
                                 if (ga == 0) continue;
                                 blend_pm_over(buf[dy * bw + dx], sr, sg, sb, ga);
+                                row_wrote = true;
                             } else {
                                 bool draw = gl->is_bitmap || (hd_scale >= 2 ? (ga > 0u) : (ga > 24u));
                                 if (!draw) continue;
+                                row_wrote = true;
                                 if (ga >= 255u) {
                                     buf[dy * bw + dx] = 0xFF000000u | (static_cast<uint32_t>(sr) << 16) |
                                                         (static_cast<uint32_t>(sg) << 8) | static_cast<uint32_t>(sb);
@@ -4104,6 +4383,13 @@ struct UiInputManager {
                                     uint32_t nb = (static_cast<uint32_t>(sb) * ga + db * (255u - ga)) / 255u;
                                     buf[dy * bw + dx] = 0xFF000000u | (nr << 16) | (ng << 8) | nb;
                                 }
+                            }
+                        }
+                        if (row_wrote && dirty_rows_240 && hd_scale >= 2) {
+                            int ly = dy / hd_scale;
+                            if (ly >= 0 && ly < 240) {
+                                dirty_rows_240[ly] = 1;
+                                if (any_dirty_out) *any_dirty_out = true;
                             }
                         }
                     }
@@ -4128,6 +4414,13 @@ struct UiInputManager {
                                     } else {
                                         buf[dy * bw + dx] = 0xFF000000u | (static_cast<uint32_t>(sr) << 16) |
                                                             (static_cast<uint32_t>(sg) << 8) | static_cast<uint32_t>(sb);
+                                    }
+                                    if (dirty_rows_240 && hd_scale >= 2) {
+                                        int ly = dy / hd_scale;
+                                        if (ly >= 0 && ly < 240) {
+                                            dirty_rows_240[ly] = 1;
+                                            if (any_dirty_out) *any_dirty_out = true;
+                                        }
                                     }
                                 }
                             }
@@ -4160,7 +4453,8 @@ struct UiInputManager {
     }
 
     static void draw_ui_text_pm(uint32_t* pix_buf, uint32_t* hd_buf, int logic_w, int logic_h, int s,
-                                const std::string& utf8, int x, int baseline_y, uint32_t color, bool shadow = true) {
+                                const std::string& utf8, int x, int baseline_y, uint32_t color, bool shadow = true,
+                                uint8_t* dirty_rows_240 = nullptr, bool* any_dirty_out = nullptr) {
         uint32_t sa = ((color >> 24) & 0xFFu);
         if (sa == 0) sa = 255u;
         if (pix_buf) {
@@ -4175,9 +4469,9 @@ struct UiInputManager {
             if (shadow) {
                 uint32_t sh_a = (sa * 190u) / 255u;
                 int sh_off = std::max(1, (s * 2 + 1) / 3);
-                render_glyphs_to_buf(hd_buf, hw, hh, utf8, x * s + sh_off, baseline_y * s + sh_off, (sh_a << 24) | 0x060810u, true, s);
+                render_glyphs_to_buf(hd_buf, hw, hh, utf8, x * s + sh_off, baseline_y * s + sh_off, (sh_a << 24) | 0x060810u, true, s, dirty_rows_240, any_dirty_out);
             }
-            render_glyphs_to_buf(hd_buf, hw, hh, utf8, x * s, baseline_y * s, color, true, s);
+            render_glyphs_to_buf(hd_buf, hw, hh, utf8, x * s, baseline_y * s, color, true, s, dirty_rows_240, any_dirty_out);
         }
     }
 
@@ -4275,7 +4569,9 @@ struct UiInputManager {
                                 int cur_hd_scale,
                                 int32_t keypad_state,
                                 bool tick_toast = true,
-                                bool hide_assist_hud = false) {
+                                bool hide_assist_hud = false,
+                                const uint8_t* game_hd_dirty_rows = nullptr,
+                                bool game_hd_any_dirty = true) {
         hd_scale = std::clamp(cur_hd_scale, 2, 4);
         if (hd_font_mode) {
             int s = hd_scale;
@@ -4291,8 +4587,11 @@ struct UiInputManager {
             for (int y = 0; y < 240; ++y) {
                 const uint32_t* fb_row = game_fb + static_cast<size_t>(y) * 240;
                 const size_t offset = static_cast<size_t>(y) * s * hw;
-                if (!game_hd_text || std::memcmp(game_hd_text + offset, empty_band,
-                                                 hw * s * sizeof(uint32_t)) == 0) {
+                const bool row_clean = !game_hd_text || !game_hd_any_dirty ||
+                    (game_hd_dirty_rows ? (game_hd_dirty_rows[y] == 0)
+                                        : (std::memcmp(game_hd_text + offset, empty_band,
+                                                       hw * s * sizeof(uint32_t)) == 0));
+                if (row_clean) {
                     uint32_t* row = display_buf_hd.data() + offset;
                     for (int x = 0; x < 240; ++x) {
                         std::fill_n(row + x * s, s, fb_row[x] | 0xFF000000u);
@@ -4324,6 +4623,7 @@ struct UiInputManager {
         if (show_softkey_bar) {
             render_softkey_bar(keypad_state);
         }
+        bool top_banner_active = false;
         if (!hide_assist_hud && !overlay_open) {
             auto truncate_hud_text = [&](std::string txt, int max_px) {
                 while (measure_ui_text(txt) > max_px && txt.size() > 4) {
@@ -4333,6 +4633,7 @@ struct UiInputManager {
                 return txt;
             };
             if (!assist_hud.ranking_warning_banner.empty()) {
+                top_banner_active = true;
                 std::string rtxt = truncate_hud_text(assist_hud.ranking_warning_banner, 224);
                 int rtw = measure_ui_text(rtxt);
                 int rw = std::min(234, rtw + 10);
@@ -4384,7 +4685,8 @@ struct UiInputManager {
         if (overlay_open) {
             render_overlay_onto_display_buf();
         }
-        if (toast_frames > 0 && !toast_text.empty()) {
+        bool toast_active = (toast_frames > 0 && !toast_text.empty());
+        if (toast_active) {
             uint32_t alpha = (toast_frames < 20) ? static_cast<uint32_t>(toast_frames * 255 / 20) : 235u;
             std::string disp_toast = toast_text;
             if (measure_ui_text(disp_toast) > 224) {
@@ -4401,13 +4703,56 @@ struct UiInputManager {
             ui_draw_text(disp_toast, bx + (bw - tw) / 2, 16, (alpha << 24) | 0xFFFFFFu);
             if (tick_toast) --toast_frames;
         }
+        if (show_fps_overlay && !overlay_open) {
+            const std::string& ftxt = fps_tracker.display_text();
+            int tw = measure_ui_text(ftxt);
+            int bw = std::min(232, tw + 8);
+            int bx = 238 - bw;
+            int by = (toast_active || top_banner_active) ? 23 : 2;
+            ui_fill_rect(bx, by, bw, 13, 0xC4080E1Cu);
+            ui_draw_border(bx, by, bw, 13, (fps_tracker.cached_color & 0x00FFFFFFu) | 0xB8000000u);
+            ui_draw_text(ftxt, bx + 4, by + 10, fps_tracker.cached_color);
+        }
+    }
+
+    uint64_t compute_repeat_scene_sig(int32_t keypad_state, bool hide_assist_hud) const {
+        if (overlay_open) return 0;
+        if (toast_frames > 0 && !toast_text.empty()) return 0;
+        if (autosave_badge_until_ms != 0 && pvp::steady_millis() < autosave_badge_until_ms) return 0;
+        uint64_t sig = 0x9E3779B97F4A7C15ULL;
+        auto mix = [&](uint64_t v) {
+            sig ^= v + 0x9E3779B97F4A7C15ULL + (sig << 6) + (sig >> 2);
+        };
+        mix(static_cast<uint64_t>(hd_font_mode ? 1 : 0));
+        mix(static_cast<uint64_t>(std::clamp(hd_scale, 2, 4)));
+        mix(static_cast<uint64_t>(show_softkey_bar ? 1 : 0));
+        mix(static_cast<uint64_t>(show_fps_overlay ? 1 : 0));
+        mix(static_cast<uint64_t>(show_fps_overlay ? fps_tracker.text_gen : 0u));
+        mix(static_cast<uint64_t>(keypad_state & ((1 << 0x15) | (1 << 0x16))));
+        mix(static_cast<uint64_t>(is_turbo_held() ? 1 : 0));
+        mix(static_cast<uint64_t>(online_mode ? 1 : 0));
+        mix(static_cast<uint64_t>(g_pvp.active() ? 1 : 0));
+        mix(static_cast<uint64_t>(g_pvp.match_started() ? g_pvp.rtt_ms() : -1));
+        mix(static_cast<uint64_t>(hide_assist_hud ? 1 : 0));
+        mix(static_cast<uint64_t>(assist_hold_down ? 1 : 0));
+        return sig == 0 ? 1ULL : sig;
+    }
+
+    bool can_reuse_uploaded_texture(uint64_t sig, SDL_Texture* tex_hd) const {
+        if (sig == 0 || sig != uploaded_scene_sig) return false;
+        const bool use_hd = (hd_font_mode && tex_hd != nullptr);
+        return use_hd ? !uploaded_hd.empty() : uploaded_pix_valid;
     }
 
     void present_sdl_frame(SDL_Renderer* ren, SDL_Texture* tex_pix, SDL_Texture* tex_hd,
-                           bool repeat_subframe = false) {
+                           bool repeat_subframe = false, bool reuse_uploaded_texture = false,
+                           uint64_t scene_sig = 0) {
         if (!ren) return;
+        if (!overlay_open) {
+            fps_tracker.on_present(FpsOverlayTracker::Clock::now(), high_fps_mode);
+        }
         int logical_h = show_softkey_bar ? 260 : 240;
-        const bool use_hd = (hd_font_mode && tex_hd && !display_buf_hd.empty());
+        const bool use_hd = (hd_font_mode && tex_hd && (!display_buf_hd.empty() || !uploaded_hd.empty()));
         SDL_Texture* active_tex = use_hd ? tex_hd : tex_pix;
         if (!active_tex) return;
 
@@ -4417,19 +4762,33 @@ struct UiInputManager {
             int s = std::clamp(hd_scale, 2, 4);
             src_w = 240 * s;
             src_h = logical_h * s;
-            // Stationary battle poses often repeat for all four presents. Check
-            // the composed pixels so key highlights, overlays and fades still
-            // update. Always upload on the first present of a new game tick.
-            if (!repeat_subframe || display_buf_hd != uploaded_hd) {
-                if (SDL_UpdateTexture(tex_hd, nullptr, display_buf_hd.data(),
-                                      src_w * static_cast<int>(sizeof(uint32_t))) == 0) {
-                    uploaded_hd.swap(display_buf_hd);
+            if (!reuse_uploaded_texture) {
+                // Stationary battle poses often repeat for all four presents. Check
+                // the composed pixels so key highlights, overlays and fades still
+                // update. Always upload on the first present of a new game tick.
+                if (!repeat_subframe || display_buf_hd != uploaded_hd) {
+                    if (SDL_UpdateTexture(tex_hd, nullptr, display_buf_hd.data(),
+                                          src_w * static_cast<int>(sizeof(uint32_t))) == 0) {
+                        uploaded_hd.swap(display_buf_hd);
+                        uploaded_scene_sig = scene_sig;
+                    } else {
+                        uploaded_hd.clear();
+                        uploaded_scene_sig = 0;
+                    }
                 } else {
-                    uploaded_hd.clear();
+                    uploaded_scene_sig = scene_sig;
                 }
             }
         } else {
-            SDL_UpdateTexture(tex_pix, nullptr, display_buf, 240 * static_cast<int>(sizeof(uint32_t)));
+            if (!reuse_uploaded_texture) {
+                if (SDL_UpdateTexture(tex_pix, nullptr, display_buf, 240 * static_cast<int>(sizeof(uint32_t))) == 0) {
+                    uploaded_pix_valid = true;
+                    uploaded_scene_sig = scene_sig;
+                } else {
+                    uploaded_pix_valid = false;
+                    uploaded_scene_sig = 0;
+                }
+            }
         }
         SDL_Rect src_rect{0, 0, src_w, src_h};
 
@@ -4559,21 +4918,22 @@ struct UiInputManager {
     // 5: 主音量
     // 6: 音乐音源 (GM SoundFont 波表 / 怀旧 Yamaha MA-5 FM)
     // 7: 帧率模式 (60 FPS / 15 FPS)
-    // 8: 字体模式 (高清平滑 HD / 原版像素 12px)
-    // 9: 当前字体
-    // 10: 底部软键栏
-    // 11: 语言/汉化 (简体中文 / 日文原版 JP；粉丝英化版 ROM 仅支持英文)
-    // 12: 减负与作弊设置 (Submenu)
-    // 13: 存档管理 (Submenu)
-    // 14..25: Keybindings (ACT_COUNT = 12)
-    // 26: 恢复默认按键配置
-    // 27: 返回游戏 (Resume)
-    // 28: 保存进度并退出
-    static constexpr int ASSIST_ROW_IDX = 12;
-    static constexpr int SAVE_ROW_IDX = 13;
-    static constexpr int BIND_START_ROW = 14;
-    static constexpr int BIND_END_ROW = BIND_START_ROW + ACT_COUNT; // 26
-    static constexpr int TOTAL_ROWS = BIND_END_ROW + 3;             // 29
+    // 8: FPS 显示 (屏幕实时帧率/帧耗时)
+    // 9: 字体模式 (高清平滑 HD / 原版像素 12px)
+    // 10: 当前字体
+    // 11: 底部软键栏
+    // 12: 语言/汉化 (简体中文 / 日文原版 JP；粉丝英化版 ROM 仅支持英文)
+    // 13: 减负与作弊设置 (Submenu)
+    // 14: 存档管理 (Submenu)
+    // 15..26: Keybindings (ACT_COUNT = 12)
+    // 27: 恢复默认按键配置
+    // 28: 返回游戏 (Resume)
+    // 29: 保存进度并退出
+    static constexpr int ASSIST_ROW_IDX = 13;
+    static constexpr int SAVE_ROW_IDX = 14;
+    static constexpr int BIND_START_ROW = 15;
+    static constexpr int BIND_END_ROW = BIND_START_ROW + ACT_COUNT; // 27
+    static constexpr int TOTAL_ROWS = BIND_END_ROW + 3;             // 30
     static constexpr int ASSIST_TOTAL_ROWS = 17;
     static constexpr int SAVE_TOTAL_ROWS = 4;
     static constexpr int VISIBLE_ROWS = 9;
@@ -4613,6 +4973,9 @@ struct UiInputManager {
         autosave_badge_until_ms = 0;
         paused_duration_ms = 0;
         turbo_bonus_ms = 0;
+        uploaded_pix_valid = false;
+        uploaded_scene_sig = 0;
+        fps_tracker.reset();
         pvp_menu_choice = 0;
         overlay_open_rooms.clear();
         clear_held_states();
@@ -4884,6 +5247,15 @@ struct UiInputManager {
         show_toast(high_fps_mode
             ? tr("帧率模式: 60 FPS (丝滑插值)", "FPS: 60 FPS (補間あり)", "FPS: 60 FPS (Smooth)")
             : tr("帧率模式: 15 FPS (原版帧率)", "FPS: 15 FPS (オリジナル)", "FPS: 15 FPS (Original)"), 90);
+    }
+
+    void toggle_fps_overlay() {
+        show_fps_overlay = !show_fps_overlay;
+        uploaded_scene_sig = 0;
+        save_config();
+        show_toast(show_fps_overlay
+            ? tr("屏幕FPS显示: 开启", "FPS表示: ON", "FPS Overlay: ON")
+            : tr("屏幕FPS显示: 关闭", "FPS表示: OFF", "FPS Overlay: OFF"), 90);
     }
 
     void toggle_font_mode() {
@@ -5513,14 +5885,16 @@ struct UiInputManager {
                 } else if (overlay_sel_row == 7) {
                     toggle_fps_mode();
                 } else if (overlay_sel_row == 8) {
-                    toggle_font_mode();
+                    toggle_fps_overlay();
                 } else if (overlay_sel_row == 9) {
-                    cycle_active_font(dir);
+                    toggle_font_mode();
                 } else if (overlay_sel_row == 10) {
+                    cycle_active_font(dir);
+                } else if (overlay_sel_row == 11) {
                     show_softkey_bar = !show_softkey_bar;
                     apply_softbar_geometry(win, ren, scale);
                     save_config();
-                } else if (overlay_sel_row == 11) {
+                } else if (overlay_sel_row == 12) {
                     toggle_language_mode();
                 } else if (overlay_sel_row == ASSIST_ROW_IDX) {
                     enter_subpage(1);
@@ -5570,14 +5944,16 @@ struct UiInputManager {
                 } else if (overlay_sel_row == 7) {
                     toggle_fps_mode();
                 } else if (overlay_sel_row == 8) {
-                    toggle_font_mode();
+                    toggle_fps_overlay();
                 } else if (overlay_sel_row == 9) {
-                    cycle_active_font(1);
+                    toggle_font_mode();
                 } else if (overlay_sel_row == 10) {
+                    cycle_active_font(1);
+                } else if (overlay_sel_row == 11) {
                     show_softkey_bar = !show_softkey_bar;
                     apply_softbar_geometry(win, ren, scale);
                     save_config();
-                } else if (overlay_sel_row == 11) {
+                } else if (overlay_sel_row == 12) {
                     toggle_language_mode();
                 } else if (overlay_sel_row == ASSIST_ROW_IDX) {
                     enter_subpage(1);
@@ -5628,6 +6004,8 @@ struct UiInputManager {
                     toggle_assist_buster_quick();
                 } else if (k == SDLK_F8) {
                     cycle_assist_encounter_quick();
+                } else if (k == SDLK_F10) {
+                    toggle_fps_overlay();
                 } else if (k == SDLK_UP || matches_act(ACT_UP, k)) {
                     overlay_sel_row = (overlay_sel_row - 1 + cur_total) % cur_total;
                 } else if (k == SDLK_DOWN || matches_act(ACT_DOWN, k)) {
@@ -6058,12 +6436,18 @@ struct UiInputManager {
                     : tr("< 15 FPS 原版帧率 >", "< 15 FPS (標準) >", "< 15 FPS (Orig) >");
                 ui_draw_text(fstr, 84, ry + 12, high_fps_mode ? 0xFF88FFAAu : 0xFFFFD874u);
             } else if (r == 8) {
+                ui_draw_text(tr("FPS显示", "FPS表示", "FPS Overlay"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
+                std::string ostr = show_fps_overlay
+                    ? tr("< 开启 (右上角) >", "< ON (右上表示) >", "< ON (Top-Right) >")
+                    : tr("< 关闭 >", "< OFF >", "< OFF >");
+                ui_draw_text(ostr, 84, ry + 12, show_fps_overlay ? 0xFF88FFAAu : 0xFF98A8C0u);
+            } else if (r == 9) {
                 ui_draw_text(tr("字体模式", "フォント方式", "Font Mode"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
                 std::string fmstr = hd_font_mode
                     ? tr("< 高清平滑 (HD) >", "< HD滑らか >", "< HD Smooth >")
                     : tr("< 原版像素 (12px) >", "< ドット (12px) >", "< Pixel (12px) >");
                 ui_draw_text(fmstr, 84, ry + 12, hd_font_mode ? 0xFF74D8FFu : 0xFFFFD874u);
-            } else if (r == 9) {
+            } else if (r == 10) {
                 ui_draw_text(tr("当前字体", "使用フォント", "Active Font"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
                 size_t cnt = g_ft.selectable_font_count(hd_font_mode);
                 std::string dname = g_ft.current_font_display_name(hd_font_mode, lang);
@@ -6076,13 +6460,13 @@ struct UiInputManager {
                 }
                 int fx = std::max(78, std::min(84, 228 - measure_ui_text(fstr)));
                 ui_draw_text(fstr, fx, ry + 12, hd_font_mode ? 0xFF88EEFFu : 0xFFFFE088u);
-            } else if (r == 10) {
+            } else if (r == 11) {
                 ui_draw_text(tr("底部软键栏", "ソフトキー欄", "Softkey Bar"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
                 std::string sstr = show_softkey_bar
                     ? tr("< 开启 >", "< ON >", "< ON >")
                     : tr("< 关闭 >", "< OFF >", "< OFF >");
                 ui_draw_text(sstr, 110, ry + 12, show_softkey_bar ? 0xFF88FFAAu : 0xFF98A8C0u);
-            } else if (r == 11) {
+            } else if (r == 12) {
                 if (is_en_rom) {
                     ui_draw_text("Language", 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
                     ui_draw_text("English (Fan EN ROM)", 84, ry + 12, 0xFF74D8FFu);
@@ -6242,7 +6626,9 @@ struct UiInputManager {
                 draw_footer_centered(tr("Enter:输入/粘贴昵称 (自动保存)", "Enter:名前入力/貼付 (自動保存)", "Enter: Edit/Paste Nickname"), 211, 0xFFFFEC88u);
             } else if (overlay_sel_row == 6) {
                 draw_footer_centered(tr("←→/Enter:切换波表SF2/怀旧FM (即时生效)", "←→/Enter:SF2/FM音源切替 (即時反映)", "<- ->/Enter: Switch SF2 / FM Synth"), 211, 0xFF88FFAAu);
-            } else if (overlay_sel_row == 9) {
+            } else if (overlay_sel_row == 8) {
+                draw_footer_centered(tr("←→/Enter:开关实时FPS/逻辑帧/耗时显示 (F10)", "←→/Enter:リアルタイムFPS/遅延表示 (F10)", "<- ->/Enter: Show live FPS & spike ms (F10)"), 211, 0xFF88FFAAu);
+            } else if (overlay_sel_row == 10) {
                 draw_footer_centered(tr("←→/Enter:切换当前模式字体 (即时生效)", "←→/Enter:フォント切替 (即時反映)", "<- ->/Enter: Switch Active Font"), 211, 0xFF74D8FFu);
             } else if (overlay_sel_row == ASSIST_ROW_IDX) {
                 draw_footer_centered(tr("Enter:进入百倍炮/减伤/Boss潜行等设置", "Enter:バスター/被ダメ/ボス設定へ", "Enter: Buster / Dmg / Boss Assist"), 211, 0xFFFFD874u);
@@ -6352,6 +6738,8 @@ struct UiInputManager {
         }
 
         close_overlay();
+        uploaded_scene_sig = 0;
+        fps_tracker.pause_break();
         if (g_audio.dev_id != 0) SDL_PauseAudioDevice(g_audio.dev_id, 0);
         auto pause_t1 = std::chrono::steady_clock::now();
         paused_duration_ms += std::chrono::duration_cast<std::chrono::milliseconds>(pause_t1 - pause_t0).count();
@@ -6371,49 +6759,108 @@ struct SurfaceTarget {
     int w = 0;
     int h = 0;
     int hd_scale = 3;
+    uint8_t* hd_dirty_rows = nullptr; // Optional 240-byte per-row dirty flags (screen-sized surfaces)
+    bool* hd_any_dirty = nullptr;
 };
 
+static void clear_hd_dirty_rows(uint32_t* hd_buf, int w, int hd_scale, uint8_t* dirty_rows, bool* any_dirty) {
+    if (!hd_buf || !dirty_rows || !any_dirty || !*any_dirty) return;
+    const size_t band = static_cast<size_t>(w * hd_scale) * static_cast<size_t>(hd_scale);
+    for (int y = 0; y < 240; ++y) {
+        if (dirty_rows[y]) {
+            std::memset(hd_buf + static_cast<size_t>(y) * band, 0, band * sizeof(uint32_t));
+            dirty_rows[y] = 0;
+        }
+    }
+    *any_dirty = false;
+}
+
+static void sync_hd_dirty_rows(uint32_t* dst_hd, uint8_t* dst_rows, bool& dst_any,
+                               const uint32_t* src_hd, const uint8_t* src_rows, bool src_any,
+                               int hd_scale) {
+    if (!dst_hd) return;
+    const size_t band = static_cast<size_t>(240 * hd_scale) * static_cast<size_t>(hd_scale);
+    if (!src_hd || !src_any) {
+        clear_hd_dirty_rows(dst_hd, 240, hd_scale, dst_rows, &dst_any);
+        return;
+    }
+    bool any_now = false;
+    for (int y = 0; y < 240; ++y) {
+        const size_t off = static_cast<size_t>(y) * band;
+        if (src_rows && src_rows[y]) {
+            std::memcpy(dst_hd + off, src_hd + off, band * sizeof(uint32_t));
+            dst_rows[y] = 1;
+            any_now = true;
+        } else if (dst_rows[y]) {
+            std::memset(dst_hd + off, 0, band * sizeof(uint32_t));
+            dst_rows[y] = 0;
+        }
+    }
+    dst_any = any_now;
+}
+
 static void attenuate_text_rect(uint32_t* pix_buf, uint32_t* hd_buf, int w, int h, int hd_scale,
-                                int rx, int ry, int rw, int rh, uint32_t cover_alpha) {
+                                int rx, int ry, int rw, int rh, uint32_t cover_alpha,
+                                const uint8_t* hd_dirty_rows = nullptr, bool hd_any_dirty = true) {
     if (rw <= 0 || rh <= 0 || cover_alpha == 0u) return;
     int y0 = std::max(0, ry), y1 = std::min(h, ry + rh);
     int x0 = std::max(0, rx), x1 = std::min(w, rx + rw);
     for (int y = y0; y < y1; ++y) {
+        bool do_hd = hd_buf && hd_any_dirty && (!hd_dirty_rows || (y < 240 && hd_dirty_rows[y] != 0));
         for (int x = x0; x < x1; ++x) {
             if (pix_buf) attenuate_pm(pix_buf[y * w + x], cover_alpha);
-            if (hd_buf) attenuate_hd_block(hd_buf, w, h, hd_scale, x, y, cover_alpha);
+            if (do_hd) attenuate_hd_block(hd_buf, w, h, hd_scale, x, y, cover_alpha);
         }
     }
 }
 
 static void attenuate_text_border(uint32_t* pix_buf, uint32_t* hd_buf, int w, int h, int hd_scale,
-                                  int rx, int ry, int rw, int rh, uint32_t cover_alpha) {
+                                  int rx, int ry, int rw, int rh, uint32_t cover_alpha,
+                                  const uint8_t* hd_dirty_rows = nullptr, bool hd_any_dirty = true) {
     if (rw <= 0 || rh <= 0 || cover_alpha == 0u) return;
-    attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx, ry, rw, 1, cover_alpha);
-    if (rh > 1) attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx, ry + rh - 1, rw, 1, cover_alpha);
+    attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx, ry, rw, 1, cover_alpha, hd_dirty_rows, hd_any_dirty);
+    if (rh > 1) attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx, ry + rh - 1, rw, 1, cover_alpha, hd_dirty_rows, hd_any_dirty);
     if (rh > 2) {
-        attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx, ry + 1, 1, rh - 2, cover_alpha);
-        if (rw > 1) attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx + rw - 1, ry + 1, 1, rh - 2, cover_alpha);
+        attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx, ry + 1, 1, rh - 2, cover_alpha, hd_dirty_rows, hd_any_dirty);
+        if (rw > 1) attenuate_text_rect(pix_buf, hd_buf, w, h, hd_scale, rx + rw - 1, ry + 1, 1, rh - 2, cover_alpha, hd_dirty_rows, hd_any_dirty);
     }
 }
 
 static void blit_rect_surface(const SurfaceTarget& dst, bool fill,
                               int rx, int ry, int rw, int rh, uint32_t col) {
     if (!dst.gfx || rw <= 0 || rh <= 0) return;
+    const bool hd_active = dst.hd_text && (!dst.hd_any_dirty || *dst.hd_any_dirty);
     auto clear_px = [&](int x, int y) {
         if (x < 0 || x >= dst.w || y < 0 || y >= dst.h) return;
         dst.gfx[y * dst.w + x] = col;
         if (dst.pix_text) dst.pix_text[y * dst.w + x] = 0u;
-        if (dst.hd_text) clear_hd_block(dst.hd_text, dst.w, dst.h, dst.hd_scale, x, y);
+        if (hd_active && (!dst.hd_dirty_rows || (y < 240 && dst.hd_dirty_rows[y]))) {
+            clear_hd_block(dst.hd_text, dst.w, dst.h, dst.hd_scale, x, y);
+        }
     };
     if (fill) {
         int y0 = std::max(0, ry), y1 = std::min(dst.h, ry + rh);
         int x0 = std::max(0, rx), x1 = std::min(dst.w, rx + rw);
+        if (x0 == 0 && x1 == dst.w && y0 == 0 && y1 == dst.h) {
+            std::fill_n(dst.gfx, static_cast<size_t>(dst.w) * static_cast<size_t>(dst.h), col);
+            if (dst.pix_text) std::fill_n(dst.pix_text, static_cast<size_t>(dst.w) * static_cast<size_t>(dst.h), 0u);
+            if (dst.hd_text) {
+                if (dst.hd_dirty_rows && dst.hd_any_dirty) {
+                    clear_hd_dirty_rows(dst.hd_text, dst.w, dst.hd_scale, dst.hd_dirty_rows, dst.hd_any_dirty);
+                } else {
+                    std::fill_n(dst.hd_text, static_cast<size_t>(dst.w * dst.hd_scale) * static_cast<size_t>(dst.h * dst.hd_scale), 0u);
+                }
+            }
+            return;
+        }
         for (int y = y0; y < y1; ++y) {
+            const bool row_hd = hd_active && (!dst.hd_dirty_rows || (y < 240 && dst.hd_dirty_rows[y]));
+            uint32_t* gfx_row = dst.gfx + static_cast<size_t>(y) * dst.w;
+            uint32_t* pix_row = dst.pix_text ? (dst.pix_text + static_cast<size_t>(y) * dst.w) : nullptr;
             for (int x = x0; x < x1; ++x) {
-                dst.gfx[y * dst.w + x] = col;
-                if (dst.pix_text) dst.pix_text[y * dst.w + x] = 0u;
-                if (dst.hd_text) clear_hd_block(dst.hd_text, dst.w, dst.h, dst.hd_scale, x, y);
+                gfx_row[x] = col;
+                if (pix_row) pix_row[x] = 0u;
+                if (row_hd) clear_hd_block(dst.hd_text, dst.w, dst.h, dst.hd_scale, x, y);
             }
         }
     } else {
@@ -6443,12 +6890,23 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
     if (!img.is_paletted && !img.transparent_enabled && img.pix_text.empty() && img.hd_text.empty() &&
         flip_mode == 0 && sx == 0 && sy == 0 && base_dx == 0 && base_dy == 0 &&
         sw == dw && sh == dh && dw == dst.w && dh == dst.h && sw == img.width && sh == img.height &&
-        dst.gfx != img.argb.data() && img.argb.size() == static_cast<size_t>(dw) * dh &&
-        std::all_of(img.argb.begin(), img.argb.end(), [](uint32_t c) { return (c >> 24) == 255; })) {
-        std::copy(img.argb.begin(), img.argb.end(), dst.gfx);
-        if (dst.pix_text) std::fill_n(dst.pix_text, img.argb.size(), 0u);
-        if (dst.hd_text) std::fill_n(dst.hd_text, img.argb.size() * dst.hd_scale * dst.hd_scale, 0u);
-        return;
+        dst.gfx != img.argb.data() && img.argb.size() == static_cast<size_t>(dw) * dh) {
+        uint32_t alpha_and = 0xFF000000u;
+        for (uint32_t c : img.argb) {
+            alpha_and &= c;
+        }
+        if ((alpha_and & 0xFF000000u) == 0xFF000000u) {
+            std::copy(img.argb.begin(), img.argb.end(), dst.gfx);
+            if (dst.pix_text) std::fill_n(dst.pix_text, img.argb.size(), 0u);
+            if (dst.hd_text) {
+                if (dst.hd_dirty_rows && dst.hd_any_dirty) {
+                    clear_hd_dirty_rows(dst.hd_text, dst.w, dst.hd_scale, dst.hd_dirty_rows, dst.hd_any_dirty);
+                } else {
+                    std::fill_n(dst.hd_text, img.argb.size() * dst.hd_scale * dst.hd_scale, 0u);
+                }
+            }
+            return;
+        }
     }
 
     const PaletteData* pal = nullptr;
@@ -6456,28 +6914,92 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
         pal = rt.get(img.palette_ref).pal.get();
     }
 
-    bool flip_h = (flip_mode == 1 || flip_mode == 3);
-    bool flip_v = (flip_mode == 2 || flip_mode == 3);
-    int S = dst.hd_scale;
-    bool src_has_pix = !img.is_paletted &&
-                       img.pix_text.size() == static_cast<size_t>(img.width) * static_cast<size_t>(img.height);
-    bool src_has_hd = !img.is_paletted && S >= 2 &&
-                      img.hd_text.size() == static_cast<size_t>(img.width * S) * static_cast<size_t>(img.height * S);
+    const bool flip_h = (flip_mode == 1 || flip_mode == 3);
+    const bool flip_v = (flip_mode == 2 || flip_mode == 3);
+    const int S = dst.hd_scale;
+    const bool src_has_pix = !img.is_paletted &&
+                             img.pix_text.size() == static_cast<size_t>(img.width) * static_cast<size_t>(img.height);
+    const bool src_has_hd = !img.is_paletted && S >= 2 &&
+                            img.hd_text.size() == static_cast<size_t>(img.width * S) * static_cast<size_t>(img.height * S);
 
-    for (int py = 0; py < dh; ++py) {
-        int out_y = base_dy + py;
-        if (out_y < 0 || out_y >= dst.h) continue;
-        int rel_sy = (py * sh) / dh;
+    const int py0 = std::max(0, -base_dy);
+    const int py1 = std::min(dh, dst.h - base_dy);
+    const int px0 = std::max(0, -base_dx);
+    const int px1 = std::min(dw, dst.w - base_dx);
+    if (py0 >= py1 || px0 >= px1) return;
+
+    const bool hd_clear_needed = dst.hd_text && (!dst.hd_any_dirty || *dst.hd_any_dirty);
+
+    // Fast 1:1 unscaled sprite path (covers 99% of battle/overworld sprites with zero per-pixel integer division)
+    if (sw == dw && sh == dh && !src_has_pix && !src_has_hd) {
+        if (img.is_paletted) {
+            const uint32_t* pal_entries = pal ? pal->entries : nullptr;
+            const bool trans_en = img.transparent_enabled;
+            const int trans_idx = img.transparent_index;
+            for (int py = py0; py < py1; ++py) {
+                const int out_y = base_dy + py;
+                const int src_y = sy + (flip_v ? (sh - 1 - py) : py);
+                if (src_y < 0 || src_y >= img.height) continue;
+                const uint8_t* src_row = img.indices.data() + static_cast<size_t>(src_y) * img.width;
+                uint32_t* dst_gfx_row = dst.gfx + static_cast<size_t>(out_y) * dst.w;
+                uint32_t* dst_pix_row = dst.pix_text ? (dst.pix_text + static_cast<size_t>(out_y) * dst.w) : nullptr;
+                const bool row_hd_clear = hd_clear_needed && (!dst.hd_dirty_rows || (out_y < 240 && dst.hd_dirty_rows[out_y]));
+                for (int px = px0; px < px1; ++px) {
+                    const int src_x = sx + (flip_h ? (sw - 1 - px) : px);
+                    if (src_x < 0 || src_x >= img.width) continue;
+                    const uint8_t idx = src_row[src_x];
+                    if (trans_en && idx == trans_idx) continue;
+                    const int out_x = base_dx + px;
+                    const uint32_t col = pal_entries ? (pal_entries[idx] | 0xFF000000u) : 0xFFFF00FFu;
+                    dst_gfx_row[out_x] = col;
+                    if (dst_pix_row) dst_pix_row[out_x] = 0u;
+                    if (row_hd_clear) clear_hd_block(dst.hd_text, dst.w, dst.h, S, out_x, out_y);
+                }
+            }
+            return;
+        } else {
+            const bool trans_en = img.transparent_enabled;
+            const uint32_t trans_rgb = img.transparent_color & 0xFFFFFFu;
+            for (int py = py0; py < py1; ++py) {
+                const int out_y = base_dy + py;
+                const int src_y = sy + (flip_v ? (sh - 1 - py) : py);
+                if (src_y < 0 || src_y >= img.height) continue;
+                const uint32_t* src_row = img.argb.data() + static_cast<size_t>(src_y) * img.width;
+                uint32_t* dst_gfx_row = dst.gfx + static_cast<size_t>(out_y) * dst.w;
+                uint32_t* dst_pix_row = dst.pix_text ? (dst.pix_text + static_cast<size_t>(out_y) * dst.w) : nullptr;
+                const bool row_hd_clear = hd_clear_needed && (!dst.hd_dirty_rows || (out_y < 240 && dst.hd_dirty_rows[out_y]));
+                for (int px = px0; px < px1; ++px) {
+                    const int src_x = sx + (flip_h ? (sw - 1 - px) : px);
+                    if (src_x < 0 || src_x >= img.width) continue;
+                    const uint32_t col = src_row[src_x];
+                    if ((col >> 24) == 0 || (trans_en && ((col & 0xFFFFFFu) == trans_rgb))) continue;
+                    const int out_x = base_dx + px;
+                    dst_gfx_row[out_x] = col | 0xFF000000u;
+                    if (dst_pix_row) dst_pix_row[out_x] = 0u;
+                    if (row_hd_clear) clear_hd_block(dst.hd_text, dst.w, dst.h, S, out_x, out_y);
+                }
+            }
+            return;
+        }
+    }
+
+    for (int py = py0; py < py1; ++py) {
+        const int out_y = base_dy + py;
+        int rel_sy = (sh == dh) ? py : ((py * sh) / dh);
         if (flip_v) rel_sy = sh - 1 - rel_sy;
-        int src_y = sy + rel_sy;
+        const int src_y = sy + rel_sy;
         if (src_y < 0 || src_y >= img.height) continue;
+        const bool row_hd_clear = hd_clear_needed && (!dst.hd_dirty_rows || (out_y < 240 && dst.hd_dirty_rows[out_y]));
+        if (src_has_hd && dst.hd_text && dst.hd_dirty_rows && out_y < 240) {
+            dst.hd_dirty_rows[out_y] = 1;
+            if (dst.hd_any_dirty) *dst.hd_any_dirty = true;
+        }
 
-        for (int px = 0; px < dw; ++px) {
-            int out_x = base_dx + px;
-            if (out_x < 0 || out_x >= dst.w) continue;
-            int rel_sx = (px * sw) / dw;
+        for (int px = px0; px < px1; ++px) {
+            const int out_x = base_dx + px;
+            int rel_sx = (sw == dw) ? px : ((px * sw) / dw);
             if (flip_h) rel_sx = sw - 1 - rel_sx;
-            int src_x = sx + rel_sx;
+            const int src_x = sx + rel_sx;
             if (src_x < 0 || src_x >= img.width) continue;
 
             bool is_trans = false;
@@ -6515,7 +7037,7 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
 
             if (dst.hd_text) {
                 if (!src_has_hd) {
-                    if (!is_trans) {
+                    if (!is_trans && row_hd_clear) {
                         clear_hd_block(dst.hd_text, dst.w, dst.h, S, out_x, out_y);
                     }
                 } else {
@@ -6524,13 +7046,13 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
                     int src_hh = img.height * S;
                     for (int sy_sub = 0; sy_sub < S; ++sy_sub) {
                         int dst_hy = out_y * S + sy_sub;
-                        int rel_hy = ((py * S + sy_sub) * sh) / dh;
+                        int rel_hy = (sh == dh) ? (py * S + sy_sub) : (((py * S + sy_sub) * sh) / dh);
                         if (flip_v) rel_hy = sh * S - 1 - rel_hy;
                         int src_hy = sy * S + rel_hy;
                         if (src_hy < 0 || src_hy >= src_hh) continue;
                         for (int sx_sub = 0; sx_sub < S; ++sx_sub) {
                             int dst_hx = out_x * S + sx_sub;
-                            int rel_hx = ((px * S + sx_sub) * sw) / dw;
+                            int rel_hx = (sw == dw) ? (px * S + sx_sub) : (((px * S + sx_sub) * sw) / dw);
                             if (flip_h) rel_hx = sw * S - 1 - rel_hx;
                             int src_hx = sx * S + rel_hx;
                             if (src_hx < 0 || src_hx >= src_hw) continue;
@@ -6557,7 +7079,8 @@ static void blit_text_surface(const SurfaceTarget& dst,
     if (dst.hd_text && dst.hd_scale >= 2) {
         int S = dst.hd_scale;
         UiInputManager::render_glyphs_to_buf(dst.hd_text, dst.w * S, dst.h * S, text,
-                                             pen_x * S, baseline_y * S, color, true, S);
+                                             pen_x * S, baseline_y * S, color, true, S,
+                                             dst.hd_dirty_rows, dst.hd_any_dirty);
     }
     if (also_draw_1x_to_gfx && dst.gfx) {
         UiInputManager::render_glyphs_to_buf(dst.gfx, dst.w, dst.h, text, pen_x, baseline_y, color, false, 0);
@@ -6595,9 +7118,13 @@ struct FrameInterpolator {
     uint32_t lock_base_fb[240 * 240] = {0};
     uint32_t lock_base_pix_text[240 * 240] = {0};
     std::vector<uint32_t> lock_base_hd_text;
+    uint8_t lock_base_hd_dirty_rows[240] = {0};
+    bool lock_base_hd_any_dirty = false;
     uint32_t interp_fb[240 * 240] = {0};
     uint32_t interp_pix_text[240 * 240] = {0};
     std::vector<uint32_t> interp_hd_text;
+    uint8_t interp_hd_dirty_rows[240] = {0};
+    bool interp_hd_any_dirty = false;
     int hd_scale = 3;
 
     std::vector<DrawCmd> prev_cmds;
@@ -6610,6 +7137,7 @@ struct FrameInterpolator {
     bool can_interpolate = false;
     bool any_motion = false;
     int subframes_presented = 4; // 1..4 across ~62.5 ms 15Hz logic tick
+    std::chrono::steady_clock::time_point tick_start_tp = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point tick_unlock_tp = std::chrono::steady_clock::now();
 
     void reset() {
@@ -6622,6 +7150,8 @@ struct FrameInterpolator {
         can_interpolate = false;
         any_motion = false;
         subframes_presented = 4;
+        clear_hd_dirty_rows(lock_base_hd_text.data(), 240, hd_scale, lock_base_hd_dirty_rows, &lock_base_hd_any_dirty);
+        clear_hd_dirty_rows(interp_hd_text.data(), 240, hd_scale, interp_hd_dirty_rows, &interp_hd_any_dirty);
     }
 
     void mark_offscreen_dirty(Ref target_img) {
@@ -6638,11 +7168,20 @@ struct FrameInterpolator {
     void ensure_hd_buffers(int s) {
         hd_scale = std::clamp(s, 2, 4);
         size_t need = static_cast<size_t>(240 * hd_scale) * static_cast<size_t>(240 * hd_scale);
-        if (lock_base_hd_text.size() != need) lock_base_hd_text.assign(need, 0u);
-        if (interp_hd_text.size() != need) interp_hd_text.assign(need, 0u);
+        if (lock_base_hd_text.size() != need) {
+            lock_base_hd_text.assign(need, 0u);
+            std::memset(lock_base_hd_dirty_rows, 0, sizeof(lock_base_hd_dirty_rows));
+            lock_base_hd_any_dirty = false;
+        }
+        if (interp_hd_text.size() != need) {
+            interp_hd_text.assign(need, 0u);
+            std::memset(interp_hd_dirty_rows, 0, sizeof(interp_hd_dirty_rows));
+            interp_hd_any_dirty = false;
+        }
     }
 
-    void copy_lock_base(const uint32_t* fb, const uint32_t* pix_text, const uint32_t* hd_text, int s) {
+    void copy_lock_base(const uint32_t* fb, const uint32_t* pix_text, const uint32_t* hd_text,
+                        const uint8_t* hd_dirty_rows, bool hd_any_dirty, int s) {
         ensure_hd_buffers(s);
         std::memcpy(lock_base_fb, fb, 240 * 240 * sizeof(uint32_t));
         if (pix_text) {
@@ -6650,16 +7189,15 @@ struct FrameInterpolator {
         } else {
             std::fill(std::begin(lock_base_pix_text), std::end(lock_base_pix_text), 0u);
         }
-        if (hd_text) {
-            std::memcpy(lock_base_hd_text.data(), hd_text, lock_base_hd_text.size() * sizeof(uint32_t));
-        } else {
-            std::fill(lock_base_hd_text.begin(), lock_base_hd_text.end(), 0u);
-        }
+        sync_hd_dirty_rows(lock_base_hd_text.data(), lock_base_hd_dirty_rows, lock_base_hd_any_dirty,
+                           hd_text, hd_dirty_rows, hd_any_dirty, hd_scale);
     }
 
     void on_screen_lock(const uint32_t* current_fb, const uint32_t* current_pix_text,
-                        const uint32_t* current_hd_text, int s) {
-        copy_lock_base(current_fb, current_pix_text, current_hd_text, s);
+                        const uint32_t* current_hd_text, const uint8_t* current_hd_dirty_rows,
+                        bool current_hd_any_dirty, int s) {
+        tick_start_tp = std::chrono::steady_clock::now();
+        copy_lock_base(current_fb, current_pix_text, current_hd_text, current_hd_dirty_rows, current_hd_any_dirty, s);
         building_cmds.clear();
         building_coverage = 0;
         capturing = true;
@@ -6729,7 +7267,8 @@ struct FrameInterpolator {
     }
 
     void on_screen_unlock(const uint32_t* final_fb, const uint32_t* final_pix_text,
-                          const uint32_t* final_hd_text, int s, bool enable_interp) {
+                          const uint32_t* final_hd_text, const uint8_t* final_hd_dirty_rows,
+                          bool final_hd_any_dirty, int s, bool enable_interp) {
         capturing = false;
         prev_cmds = std::move(curr_cmds);
         curr_cmds = std::move(building_cmds);
@@ -6743,19 +7282,19 @@ struct FrameInterpolator {
         subframes_presented = 4;
 
         if (!enable_interp || prev_cmds.empty() || curr_cmds.empty()) {
-            copy_lock_base(final_fb, final_pix_text, final_hd_text, s);
+            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
             return;
         }
         // Only interpolate full-viewport scenes (Overworld, Battle, Menus, Title) so tiny
         // incremental wipe patches never leave trails on uncleared backgrounds
         if (cov < 240 * 160) {
-            copy_lock_base(final_fb, final_pix_text, final_hd_text, s);
+            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
             return;
         }
         int n_prev = static_cast<int>(prev_cmds.size());
         int n_curr = static_cast<int>(curr_cmds.size());
         if (std::abs(n_curr - n_prev) > std::max(16, (n_curr * 3) / 5)) {
-            copy_lock_base(final_fb, final_pix_text, final_hd_text, s);
+            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
             return;
         }
 
@@ -6926,8 +7465,10 @@ struct FrameInterpolator {
         ensure_hd_buffers(hd_scale);
         std::memcpy(interp_fb, lock_base_fb, 240 * 240 * sizeof(uint32_t));
         std::memcpy(interp_pix_text, lock_base_pix_text, 240 * 240 * sizeof(uint32_t));
-        std::memcpy(interp_hd_text.data(), lock_base_hd_text.data(), interp_hd_text.size() * sizeof(uint32_t));
-        SurfaceTarget dst{interp_fb, interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale};
+        sync_hd_dirty_rows(interp_hd_text.data(), interp_hd_dirty_rows, interp_hd_any_dirty,
+                           lock_base_hd_text.data(), lock_base_hd_dirty_rows, lock_base_hd_any_dirty, hd_scale);
+        SurfaceTarget dst{interp_fb, interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale,
+                          interp_hd_dirty_rows, &interp_hd_any_dirty};
         bool draw_1x_to_gfx = rt.should_bake_1x_text_into_gfx();
 
         for (const DrawCmd& c : curr_cmds) {
@@ -6955,18 +7496,21 @@ struct FrameInterpolator {
                 case CmdKind::OP_FB_FILL_RECT_ALPHA: {
                     UiInputManager::fill_rect_alpha(interp_fb, 240, 240, dx, dy, c.dw, c.dh, c.color);
                     uint32_t ca = (c.color >> 24) & 0xFFu;
-                    attenuate_text_rect(interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale, dx, dy, c.dw, c.dh, ca);
+                    attenuate_text_rect(interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale, dx, dy, c.dw, c.dh, ca,
+                                        interp_hd_dirty_rows, interp_hd_any_dirty);
                     break;
                 }
                 case CmdKind::OP_FB_DRAW_BORDER: {
                     UiInputManager::draw_rect_border(interp_fb, 240, 240, dx, dy, c.dw, c.dh, c.color);
                     uint32_t ca = (c.color >> 24) & 0xFFu;
-                    attenuate_text_border(interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale, dx, dy, c.dw, c.dh, ca);
+                    attenuate_text_border(interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale, dx, dy, c.dw, c.dh, ca,
+                                          interp_hd_dirty_rows, interp_hd_any_dirty);
                     break;
                 }
                 case CmdKind::OP_FB_TEXT:
                     UiInputManager::draw_ui_text_pm(interp_pix_text, interp_hd_text.data(), 240, 240, hd_scale,
-                                                    c.text, dx, dy, c.color, c.shadow);
+                                                    c.text, dx, dy, c.color, c.shadow,
+                                                    interp_hd_dirty_rows, &interp_hd_any_dirty);
                     if (draw_1x_to_gfx) {
                         UiInputManager::draw_ui_text(interp_fb, 240, 240, c.text, dx, dy, c.color, c.shadow);
                     }
@@ -7033,6 +7577,11 @@ void set_custom_sav_path(const std::string& sav_path) {
 void set_cli_fps_override(int fps) {
     g_ui.has_cli_fps_override = true;
     g_ui.cli_high_fps_mode = (fps >= 30);
+}
+
+void set_cli_show_fps(bool enabled) {
+    g_ui.has_cli_show_fps = true;
+    g_ui.cli_show_fps = enabled;
 }
 
 void set_cli_pvp_action(int mode, uint32_t room_id) {
@@ -7295,11 +7844,11 @@ uint32_t DojaRuntime::interp_test_img_gen(Ref img_ref) const {
 
 void DojaRuntime::interp_test_begin_frame() {
     g_interp.test_capture_override = true;
-    g_interp.on_screen_lock(framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_);
+    g_interp.on_screen_lock(framebuffer_, fb_pix_text_, fb_hd_text_.data(), fb_hd_dirty_rows_, fb_hd_any_dirty_, hd_scale_);
 }
 
 bool DojaRuntime::interp_test_end_and_rasterize(float alpha, uint32_t* out_fb_240x240) {
-    g_interp.on_screen_unlock(framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_, true);
+    g_interp.on_screen_unlock(framebuffer_, fb_pix_text_, fb_hd_text_.data(), fb_hd_dirty_rows_, fb_hd_any_dirty_, hd_scale_, true);
     g_interp.test_capture_override = false;
     if (!g_interp.can_interpolate) return false;
     g_interp.rasterize_subframe(*this, alpha);
@@ -7316,7 +7865,8 @@ bool DojaRuntime::interp_test_end_and_rasterize(float alpha, uint32_t* out_fb_24
 void DojaRuntime::fb_fill_rect_alpha(int rx, int ry, int rw, int rh, uint32_t argb) {
     UiInputManager::fill_rect_alpha(framebuffer_, 240, 240, rx, ry, rw, rh, argb);
     uint32_t ca = (argb >> 24) & 0xFFu;
-    attenuate_text_rect(fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_, rx, ry, rw, rh, ca);
+    attenuate_text_rect(fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_, rx, ry, rw, rh, ca,
+                        fb_hd_dirty_rows_, fb_hd_any_dirty_);
     if (g_interp.capturing && (g_interp.test_capture_override || (g_ui.high_fps_mode && sdl_renderer_ && !fast_forward_))) {
         g_interp.record_fb_rect_alpha(rx, ry, rw, rh, argb);
     }
@@ -7325,7 +7875,8 @@ void DojaRuntime::fb_fill_rect_alpha(int rx, int ry, int rw, int rh, uint32_t ar
 void DojaRuntime::fb_draw_border(int rx, int ry, int rw, int rh, uint32_t argb) {
     UiInputManager::draw_rect_border(framebuffer_, 240, 240, rx, ry, rw, rh, argb);
     uint32_t ca = (argb >> 24) & 0xFFu;
-    attenuate_text_border(fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_, rx, ry, rw, rh, ca);
+    attenuate_text_border(fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_, rx, ry, rw, rh, ca,
+                          fb_hd_dirty_rows_, fb_hd_any_dirty_);
     if (g_interp.capturing && (g_interp.test_capture_override || (g_ui.high_fps_mode && sdl_renderer_ && !fast_forward_))) {
         g_interp.record_fb_border(rx, ry, rw, rh, argb);
     }
@@ -7337,7 +7888,8 @@ int DojaRuntime::fb_measure_text(const std::string& utf8) const {
 
 void DojaRuntime::fb_draw_text(const std::string& utf8, int x, int baseline_y, uint32_t color, bool shadow) {
     UiInputManager::draw_ui_text_pm(fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_,
-                                    utf8, x, baseline_y, color, shadow);
+                                    utf8, x, baseline_y, color, shadow,
+                                    fb_hd_dirty_rows_, &fb_hd_any_dirty_);
     if (should_bake_1x_text_into_gfx()) {
         UiInputManager::draw_ui_text(framebuffer_, 240, 240, utf8, x, baseline_y, color, shadow);
     }
@@ -7398,6 +7950,70 @@ bool DojaRuntime::init(const std::string& jar_path, const std::string& sp_path, 
     g_ui.data_dir = data_dir_;
     jar_path_ = resolve_runtime_path(jar_path, search_base);
     sp_path_ = resolve_runtime_path(sp_path, search_base);
+    jar_bytes_.clear();
+    jar_index_.clear();
+    {
+        std::ifstream jf(jar_path_, std::ios::binary | std::ios::ate);
+        if (jf) {
+            std::streamsize sz = jf.tellg();
+            if (sz > 0) {
+                jar_bytes_.resize(static_cast<size_t>(sz));
+                jf.seekg(0, std::ios::beg);
+                if (!jf.read(reinterpret_cast<char*>(jar_bytes_.data()), sz)) {
+                    jar_bytes_.clear();
+                }
+            }
+        }
+        // Index all ZIP local entries once in memory to avoid re-opening the .jar on every load
+        const uint8_t* zip_data = jar_bytes_.data();
+        const size_t zip_size = jar_bytes_.size();
+        size_t pos = 0;
+        while (pos + 30 <= zip_size) {
+            if (zip_data[pos] != 'P' || zip_data[pos + 1] != 'K' ||
+                zip_data[pos + 2] != 3 || zip_data[pos + 3] != 4) {
+                break;
+            }
+            uint16_t flags = read_le16(zip_data + pos + 6);
+            uint16_t method = read_le16(zip_data + pos + 8);
+            uint32_t comp_size = read_le32(zip_data + pos + 18);
+            uint32_t uncomp_size = read_le32(zip_data + pos + 22);
+            uint16_t name_len = read_le16(zip_data + pos + 26);
+            uint16_t extra_len = read_le16(zip_data + pos + 28);
+            size_t data_start = pos + 30 + name_len + extra_len;
+            if (pos + 30 + name_len > zip_size) break;
+            std::string entry_name(reinterpret_cast<const char*>(zip_data + pos + 30), name_len);
+            if ((flags & 0x0008) && comp_size == 0) {
+                for (size_t cpos = data_start; cpos + 46 <= zip_size; ++cpos) {
+                    if (zip_data[cpos] == 'P' && zip_data[cpos + 1] == 'K' && zip_data[cpos + 2] == 1 && zip_data[cpos + 3] == 2) {
+                        uint16_t cname_len = read_le16(zip_data + cpos + 28);
+                        uint16_t cextra_len = read_le16(zip_data + cpos + 30);
+                        uint16_t ccomment_len = read_le16(zip_data + cpos + 32);
+                        if (cpos + 46 + cname_len <= zip_size) {
+                            std::string cname(reinterpret_cast<const char*>(zip_data + cpos + 46), cname_len);
+                            if (cname == entry_name) {
+                                comp_size = read_le32(zip_data + cpos + 20);
+                                uncomp_size = read_le32(zip_data + cpos + 24);
+                                break;
+                            }
+                        }
+                        cpos += 45 + cname_len + cextra_len + ccomment_len;
+                    }
+                }
+            }
+            if (data_start + comp_size <= zip_size) {
+                jar_index_.push_back({std::move(entry_name), JarZipEntry{data_start, method, comp_size, uncomp_size}});
+            }
+            pos = data_start + comp_size;
+            if ((flags & 0x0008) && pos + 16 <= zip_size) {
+                if (zip_data[pos] == 'P' && zip_data[pos + 1] == 'K' && zip_data[pos + 2] == 7 && zip_data[pos + 3] == 8) {
+                    pos += 16;
+                }
+            }
+        }
+        std::sort(jar_index_.begin(), jar_index_.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+    }
     if (g_ui.config_path == "controls.cfg") {
         if (!data_dir_.empty()) {
             g_ui.config_path = (std::filesystem::path(data_dir_) / "controls.cfg").string();
@@ -7409,7 +8025,12 @@ bool DojaRuntime::init(const std::string& jar_path, const std::string& sp_path, 
     hd_scale_ = (scale >= 2) ? std::clamp(scale, 2, 4) : 3;
     g_ui.hd_scale = hd_scale_;
     fb_hd_text_.assign(static_cast<size_t>(240 * hd_scale_) * static_cast<size_t>(240 * hd_scale_), 0u);
+    std::memset(fb_hd_dirty_rows_, 0, sizeof(fb_hd_dirty_rows_));
+    fb_hd_any_dirty_ = false;
     std::fill(std::begin(fb_pix_text_), std::end(fb_pix_text_), 0u);
+    g_ui.fps_tracker.reset();
+    g_ui.uploaded_pix_valid = false;
+    g_ui.uploaded_scene_sig = 0;
 
     g_ft.init(base_dir, asset_dir_);
     g_audio.init_soundfonts(base_dir, asset_dir_);
@@ -7660,6 +8281,10 @@ void DojaRuntime::shutdown() {
     g_ui.close_controllers();
     g_audio.shutdown_sdl_audio();
     g_ui.uploaded_hd.clear();
+    g_ui.uploaded_pix_valid = false;
+    g_ui.uploaded_scene_sig = 0;
+    jar_bytes_.clear();
+    jar_index_.clear();
     if (sdl_texture_hd_) {
         SDL_DestroyTexture(static_cast<SDL_Texture*>(sdl_texture_hd_));
         sdl_texture_hd_ = nullptr;
@@ -8278,11 +8903,49 @@ void DojaRuntime::bastore(Ref arr, int32_t idx, int32_t val) {
 }
 
 std::vector<uint8_t> DojaRuntime::read_jar_Bytes(const std::string& entry_path) {
+    std::string clean_target = entry_path;
+    while (!clean_target.empty() && clean_target[0] == '/') {
+        clean_target.erase(0, 1);
+    }
+    if (!jar_bytes_.empty() && !jar_index_.empty()) {
+        auto it = std::lower_bound(jar_index_.begin(), jar_index_.end(), clean_target,
+            [](const auto& kv, const std::string& key) { return kv.first < key; });
+        if (it != jar_index_.end() && it->first == clean_target) {
+            const JarZipEntry& e = it->second;
+            std::vector<uint8_t> out;
+            if (e.method == 0) {
+                out.assign(jar_bytes_.data() + e.data_start, jar_bytes_.data() + e.data_start + e.comp_size);
+                return out;
+            }
+            if (e.method == 8) {
+                out.resize(e.uncomp_size > 0 ? e.uncomp_size : e.comp_size * 4 + 4096);
+                z_stream strm{};
+                strm.next_in = const_cast<Bytef*>(jar_bytes_.data() + e.data_start);
+                strm.avail_in = e.comp_size;
+                strm.next_out = out.data();
+                strm.avail_out = out.size();
+                if (inflateInit2(&strm, -MAX_WBITS) != Z_OK) return {};
+                int ret = inflate(&strm, Z_FINISH);
+                while (ret == Z_OK || ret == Z_BUF_ERROR) {
+                    if (strm.avail_in == 0) break;
+                    size_t old_sz = out.size();
+                    out.resize(old_sz * 2);
+                    strm.next_out = out.data() + strm.total_out;
+                    strm.avail_out = out.size() - strm.total_out;
+                    ret = inflate(&strm, Z_FINISH);
+                }
+                out.resize(strm.total_out);
+                inflateEnd(&strm);
+                return out;
+            }
+        }
+        return {};
+    }
     std::ifstream jf(jar_path_, std::ios::binary);
     if (!jf) return {};
     std::vector<uint8_t> zip_bytes((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
     std::vector<uint8_t> out;
-    extract_zip_entry(zip_bytes.data(), zip_bytes.size(), entry_path, out);
+    extract_zip_entry(zip_bytes.data(), zip_bytes.size(), clean_target, out);
     return out;
 }
 
@@ -8297,7 +8960,8 @@ void DojaRuntime::draw_image_internal(HeapObject& gfx, Ref img_ref, int dx, int 
         }
     }
 
-    SurfaceTarget dst{framebuffer_, fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_};
+    SurfaceTarget dst{framebuffer_, fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_,
+                      fb_hd_dirty_rows_, &fb_hd_any_dirty_};
     if (gfx.target_image > 0) {
         HeapObject& t_obj = get(gfx.target_image);
         if (t_obj.img && !t_obj.img->argb.empty()) {
@@ -8316,6 +8980,8 @@ void DojaRuntime::draw_image_internal(HeapObject& gfx, Ref img_ref, int dx, int 
             dst.hd_text = t_obj.img->hd_text.empty() ? nullptr : t_obj.img->hd_text.data();
             dst.w = tw;
             dst.h = th;
+            dst.hd_dirty_rows = nullptr;
+            dst.hd_any_dirty = nullptr;
         }
         g_interp.mark_offscreen_dirty(gfx.target_image);
     }
@@ -8330,7 +8996,8 @@ void DojaRuntime::draw_image_internal(HeapObject& gfx, Ref img_ref, int dx, int 
 }
 
 void DojaRuntime::draw_text_internal(HeapObject& gfx, const std::string& text, int x, int y) {
-    SurfaceTarget dst{framebuffer_, fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_};
+    SurfaceTarget dst{framebuffer_, fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_,
+                      fb_hd_dirty_rows_, &fb_hd_any_dirty_};
     if (gfx.target_image > 0) {
         HeapObject& t_obj = get(gfx.target_image);
         if (t_obj.img && !t_obj.img->argb.empty()) {
@@ -8347,6 +9014,8 @@ void DojaRuntime::draw_text_internal(HeapObject& gfx, const std::string& text, i
             dst.hd_text = t_obj.img->hd_text.data();
             dst.w = tw;
             dst.h = th;
+            dst.hd_dirty_rows = nullptr;
+            dst.hd_any_dirty = nullptr;
         }
         g_interp.mark_offscreen_dirty(gfx.target_image);
     }
@@ -8460,6 +9129,8 @@ void DojaRuntime::poll_events() {
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_RENDER_DEVICE_RESET || ev.type == SDL_RENDER_TARGETS_RESET) {
             g_ui.uploaded_hd.clear();
+            g_ui.uploaded_pix_valid = false;
+            g_ui.uploaded_scene_sig = 0;
         }
         if (g_ui.overlay_open) {
             bool quit_req = false;
@@ -8514,9 +9185,12 @@ void DojaRuntime::poll_events() {
         } else if (ev.type == SDL_APP_WILLENTERBACKGROUND) {
             save_sav_overlay();
             g_ui.save_config();
+            g_ui.fps_tracker.pause_break();
             if (g_audio.dev_id != 0) SDL_PauseAudioDevice(g_audio.dev_id, 1);
             g_ui.assist_hold_down = false;
         } else if (ev.type == SDL_APP_DIDENTERFOREGROUND) {
+            g_ui.fps_tracker.pause_break();
+            g_ui.uploaded_scene_sig = 0;
             if (g_audio.dev_id != 0) SDL_PauseAudioDevice(g_audio.dev_id, 0);
         } else if (ev.type == SDL_WINDOWEVENT &&
                    (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
@@ -8580,6 +9254,10 @@ void DojaRuntime::poll_events() {
                 }
                 if (sym == SDLK_F8) {
                     g_ui.cycle_assist_encounter_quick();
+                    continue;
+                }
+                if (sym == SDLK_F10) {
+                    g_ui.toggle_fps_overlay();
                     continue;
                 }
                 if (sym == SDLK_F11 || (sym == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT))) {
@@ -8769,21 +9447,31 @@ void DojaRuntime::present_screen() {
         bool win_minimized = win && ((SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) != 0);
         bool interp_active = !win_minimized && g_ui.high_fps_mode && !fast_forward_ &&
                              (!g_ui.is_turbo_held() || g_pvp.active());
-        g_interp.on_screen_unlock(framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_, interp_active);
+        if (!g_ui.overlay_open) {
+            g_ui.fps_tracker.on_logic_tick(FpsOverlayTracker::Clock::now());
+        }
+        g_interp.on_screen_unlock(framebuffer_, fb_pix_text_, fb_hd_text_.data(),
+                                  fb_hd_dirty_rows_, fb_hd_any_dirty_, hd_scale_, interp_active);
 
         if (!(win_minimized && g_pvp.active())) {
             const uint32_t* present_fb = framebuffer_;
             const uint32_t* present_pix_text = fb_pix_text_;
             const uint32_t* present_hd_text = fb_hd_text_.data();
+            const uint8_t* present_hd_dirty_rows = fb_hd_dirty_rows_;
+            bool present_hd_any_dirty = fb_hd_any_dirty_;
             if (interp_active && g_interp.can_interpolate && g_interp.any_motion) {
                 g_interp.rasterize_subframe(*this, 0.25f);
                 present_fb = g_interp.interp_fb;
                 present_pix_text = g_interp.interp_pix_text;
                 present_hd_text = g_interp.interp_hd_text.data();
+                present_hd_dirty_rows = g_interp.interp_hd_dirty_rows;
+                present_hd_any_dirty = g_interp.interp_hd_any_dirty;
             }
+            const bool hide_assist = pvp_match_active_ || pvp_self_test_;
             g_ui.compose_display_buffer(present_fb, present_pix_text, present_hd_text, hd_scale_, keypad_state_, true,
-                                        pvp_match_active_ || pvp_self_test_);
-            g_ui.present_sdl_frame(ren, tex_pix, tex_hd);
+                                        hide_assist, present_hd_dirty_rows, present_hd_any_dirty);
+            uint64_t scene_sig = (!g_interp.any_motion) ? g_ui.compute_repeat_scene_sig(keypad_state_, hide_assist) : 0ULL;
+            g_ui.present_sdl_frame(ren, tex_pix, tex_hd, false, false, scene_sig);
         } else if (g_ui.toast_frames > 0) {
             --g_ui.toast_frames;
         }
@@ -8807,7 +9495,7 @@ void DojaRuntime::present_screen() {
     if (max_frames_ > 0 && frame_count_ >= max_frames_) {
         if (!dump_ppm_path_.empty()) {
             g_ui.compose_display_buffer(framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_, keypad_state_, false,
-                                        pvp_match_active_ || pvp_self_test_);
+                                        pvp_match_active_ || pvp_self_test_, fb_hd_dirty_rows_, fb_hd_any_dirty_);
             int dump_h = g_ui.show_softkey_bar ? 260 : 240;
             std::ofstream ppm(dump_ppm_path_, std::ios::binary | std::ios::trunc);
             if (ppm) {
@@ -8896,7 +9584,7 @@ void DojaRuntime::yield_spin_wait() {
         if (!(win_minimized && g_pvp.active())) {
             g_ui.compose_display_buffer(
                 framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_, keypad_state_, false,
-                pvp_match_active_ || pvp_self_test_);
+                pvp_match_active_ || pvp_self_test_, fb_hd_dirty_rows_, fb_hd_any_dirty_);
             g_ui.present_sdl_frame(
                 static_cast<SDL_Renderer*>(sdl_renderer_),
                 static_cast<SDL_Texture*>(sdl_texture_),
@@ -8949,28 +9637,57 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
                 g_interp.subframes_presented < max_sf) {
                 auto now_tp = std::chrono::steady_clock::now();
                 double elapsed_ms = std::chrono::duration<double, std::milli>(now_tp - g_interp.tick_unlock_tp).count();
+                double tick_elapsed_ms = std::chrono::duration<double, std::milli>(now_tp - g_interp.tick_start_tp).count();
                 static constexpr double kSubTargetsMs[4] = {0.0, 14.0, 28.5, 43.0};
                 int next_sf = g_interp.subframes_presented; // 1 -> 2 (-> 3 in offline mode)
                 double max_allowed_ms = g_pvp.active() ? 35.0 : 52.0;
-                if (elapsed_ms >= kSubTargetsMs[next_sf] && elapsed_ms < max_allowed_ms) {
+                // In offline mode, only guard against overshooting the 62ms logic deadline when the
+                // tick itself already stalled past ~58.5ms; normal 60Hz presents (with ~3ms left to
+                // the next VSync after the 43ms target) still land cleanly before 62ms.
+                double max_tick_elapsed_ms = g_pvp.active() ? 52.0 : 58.5;
+                if (elapsed_ms >= kSubTargetsMs[next_sf] && elapsed_ms < max_allowed_ms &&
+                    (g_pvp.active() || tick_elapsed_ms < max_tick_elapsed_ms)) {
                     g_interp.subframes_presented = next_sf + 1;
+                    const bool hide_assist = pvp_match_active_ || pvp_self_test_;
+                    SDL_Texture* tex_hd = static_cast<SDL_Texture*>(sdl_texture_hd_);
+                    if (!g_interp.any_motion) {
+                        uint64_t scene_sig = g_ui.compute_repeat_scene_sig(keypad_state_, hide_assist);
+                        if (g_ui.can_reuse_uploaded_texture(scene_sig, tex_hd)) {
+                            g_ui.present_sdl_frame(
+                                static_cast<SDL_Renderer*>(sdl_renderer_),
+                                static_cast<SDL_Texture*>(sdl_texture_),
+                                tex_hd,
+                                true,
+                                true,
+                                scene_sig
+                            );
+                            return Slot(0);
+                        }
+                    }
                     const uint32_t* sub_fb = framebuffer_;
                     const uint32_t* sub_pix_text = fb_pix_text_;
                     const uint32_t* sub_hd_text = fb_hd_text_.data();
+                    const uint8_t* sub_hd_dirty_rows = fb_hd_dirty_rows_;
+                    bool sub_hd_any_dirty = fb_hd_any_dirty_;
                     if (g_interp.can_interpolate && g_interp.any_motion && next_sf < (max_sf - 1)) {
                         float alpha = std::clamp(static_cast<float>((elapsed_ms + 15.5) / 62.0), 0.25f, 1.0f);
                         g_interp.rasterize_subframe(*this, alpha);
                         sub_fb = g_interp.interp_fb;
                         sub_pix_text = g_interp.interp_pix_text;
                         sub_hd_text = g_interp.interp_hd_text.data();
+                        sub_hd_dirty_rows = g_interp.interp_hd_dirty_rows;
+                        sub_hd_any_dirty = g_interp.interp_hd_any_dirty;
                     }
                     g_ui.compose_display_buffer(sub_fb, sub_pix_text, sub_hd_text, hd_scale_, keypad_state_, false,
-                                                pvp_match_active_ || pvp_self_test_);
+                                                hide_assist, sub_hd_dirty_rows, sub_hd_any_dirty);
+                    uint64_t scene_sig = (!g_interp.any_motion) ? g_ui.compute_repeat_scene_sig(keypad_state_, hide_assist) : 0ULL;
                     g_ui.present_sdl_frame(
                         static_cast<SDL_Renderer*>(sdl_renderer_),
                         static_cast<SDL_Texture*>(sdl_texture_),
-                        static_cast<SDL_Texture*>(sdl_texture_hd_),
-                        !g_interp.any_motion
+                        tex_hd,
+                        !g_interp.any_motion,
+                        false,
+                        scene_sig
                     );
                     return Slot(0);
                 }
@@ -9439,7 +10156,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
         if (m == "lock") {
             graphics_locked_ = true;
             if (gfx.target_image == 0) {
-                g_interp.on_screen_lock(framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_);
+                g_interp.on_screen_lock(framebuffer_, fb_pix_text_, fb_hd_text_.data(),
+                                        fb_hd_dirty_rows_, fb_hd_any_dirty_, hd_scale_);
             }
             return Slot(0);
         }
@@ -9457,7 +10175,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
             int rh = args[4].i;
             uint32_t col = static_cast<uint32_t>(gfx.aux_i32) | 0xFF000000u;
 
-            SurfaceTarget dst{framebuffer_, fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_};
+            SurfaceTarget dst{framebuffer_, fb_pix_text_, fb_hd_text_.data(), 240, 240, hd_scale_,
+                              fb_hd_dirty_rows_, &fb_hd_any_dirty_};
             if (gfx.target_image > 0) {
                 HeapObject& t_obj = get(gfx.target_image);
                 if (t_obj.img && !t_obj.img->argb.empty()) {
@@ -9466,6 +10185,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
                     dst.hd_text = t_obj.img->hd_text.empty() ? nullptr : t_obj.img->hd_text.data();
                     dst.w = t_obj.img->width;
                     dst.h = t_obj.img->height;
+                    dst.hd_dirty_rows = nullptr;
+                    dst.hd_any_dirty = nullptr;
                 }
                 g_interp.mark_offscreen_dirty(gfx.target_image);
             }

@@ -40,7 +40,8 @@ void key(SDL_Keycode code, Uint32 window_id) {
     require(SDL_PushEvent(&event) == 1, "could not enqueue menu input");
 }
 
-void check_backdrop(rmexe::DojaRuntime& rt, SDL_Renderer* renderer) {
+void check_backdrop(rmexe::DojaRuntime& rt, SDL_Renderer* renderer, Uint32 window_id,
+                    const std::filesystem::path& cfg_path) {
     using rmexe::Slot;
     Slot size[]{Slot(240), Slot(240)};
     auto image = rt.invoke_external("com/nttdocomo/ui/Image", "createImage", "(II)Lcom/nttdocomo/ui/Image;", size, 2).r;
@@ -71,6 +72,47 @@ void check_backdrop(rmexe::DojaRuntime& rt, SDL_Renderer* renderer) {
     src.argb[center] = 0x00000000;
     draw();
     require(read_pixel() == 0x123456, "transparent pixel overwrote the backdrop");
+
+    // Verify drawString marks HD text dirty rows and a subsequent opaque backdrop clears them cleanly.
+    Slot str_args[]{Slot(graphics), Slot(rt.alloc_string("TEST")), Slot(110), Slot(124)};
+    rt.invoke_external("com/nttdocomo/ui/Graphics", "drawString", "(Ljava/lang/String;II)V", str_args, 4);
+    rt.present_screen();
+    src.argb.assign(240 * 240, 0xFF102030u);
+    draw();
+    require(read_pixel() == 0x102030u, "opaque backdrop did not clear drawString HD text");
+
+    // Verify F10 toggles the on-screen FPS overlay, renders into the top-right corner, and persists to config.
+    auto read_file_text = [](const std::filesystem::path& p) {
+        std::ifstream f(p);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    // Wait out startup toast frames so the FPS badge sits cleanly at y = 2..14 in the top-right.
+    for (int i = 0; i < 130; ++i) draw();
+    auto read_region_changed = [&](uint32_t bg_rgb) {
+        for (int y = 6; y <= 40; y += 3) {
+            for (int x = 540; x <= 710; x += 6) {
+                SDL_Rect pt{x, y, 1, 1};
+                uint32_t px = 0;
+                require(SDL_RenderReadPixels(renderer, &pt, SDL_PIXELFORMAT_ARGB8888, &px, 4) == 0,
+                        "cannot read FPS overlay region");
+                if ((px & 0xFFFFFFu) != bg_rgb) return true;
+            }
+        }
+        return false;
+    };
+    require(!read_region_changed(0x102030u), "top-right region should be clean before enabling FPS overlay");
+    key(SDLK_F10, window_id);
+    rt.poll_events();
+    require(read_file_text(cfg_path).find("show_fps_overlay=1") != std::string::npos,
+            "F10 did not persist show_fps_overlay=1");
+    for (int i = 0; i < 100; ++i) draw(); // let toggle toast expire so badge sits at top-right y=2
+    require(read_region_changed(0x102030u), "FPS overlay did not render after pressing F10");
+    key(SDLK_F10, window_id);
+    rt.poll_events();
+    require(read_file_text(cfg_path).find("show_fps_overlay=0") != std::string::npos,
+            "F10 did not persist show_fps_overlay=0");
+    for (int i = 0; i < 100; ++i) draw();
+    require(!read_region_changed(0x102030u), "FPS overlay stayed visible after toggling off");
 }
 
 } // namespace
@@ -108,7 +150,7 @@ int main() {
                 runtime->set_collection_mode(true);
                 runtime->attach_external_sdl(window, renderer);
                 init_runtime(*runtime);
-                check_backdrop(*runtime, renderer);
+                check_backdrop(*runtime, renderer, window_id, fixture.dir / "controls.cfg");
                 // Open Settings. Up wraps to Quit; Up again selects Return to Launcher.
                 key(SDLK_F1, window_id);
                 key(SDLK_UP, window_id);
