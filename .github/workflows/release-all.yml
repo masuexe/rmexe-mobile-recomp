@@ -251,11 +251,24 @@ jobs:
             exit 0
           fi
           mkdir -p dist
+          run_gradle_with_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if (cd android && gradle "$@" --no-daemon); then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "Gradle attempt $attempt failed (transient Maven 429?); retrying in $((attempt * 20))s..."
+                sleep $((attempt * 20))
+              fi
+            done
+            return 1
+          }
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
-            (cd android && gradle assembleRelease -PbundleUserRoms=false --no-daemon)
+            run_gradle_with_retry assembleRelease -PbundleUserRoms=false
             echo "release=true" >> "$GITHUB_OUTPUT"
           else
-            (cd android && gradle assembleDebug -PbundleUserRoms=${{ inputs.bundle_user_roms == 'true' }} --no-daemon)
+            run_gradle_with_retry assembleDebug -PbundleUserRoms=${{ inputs.bundle_user_roms == 'true' }}
             cp android/app/build/outputs/apk/debug/app-debug.apk dist/rmexe-collection-android-arm64.apk
           fi
       - name: Sign and verify the Android release APK

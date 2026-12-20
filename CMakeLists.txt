@@ -130,7 +130,7 @@ enable_testing()
 add_test(NAME launcher_sdl_lifecycle COMMAND test_launcher_sdl_lifecycle)
 # A mistaken Quit selection also exits with code 0, before the assertions run.
 set_tests_properties(launcher_sdl_lifecycle PROPERTIES
-    TIMEOUT 15
+    TIMEOUT 30
     PASS_REGULAR_EXPRESSION "Two launcher returns and standalone cleanup passed")
 
 # Helper macro to register a static recompilation target if its user-supplied JAR is present

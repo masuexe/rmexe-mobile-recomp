@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -86,32 +87,33 @@ void check_backdrop(rmexe::DojaRuntime& rt, SDL_Renderer* renderer, Uint32 windo
         std::ifstream f(p);
         return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     };
-    // Wait out startup toast frames so the FPS badge sits cleanly at y = 2..14 in the top-right.
-    for (int i = 0; i < 130; ++i) draw();
     auto read_region_changed = [&](uint32_t bg_rgb) {
-        for (int y = 6; y <= 40; y += 3) {
-            for (int x = 540; x <= 710; x += 6) {
-                SDL_Rect pt{x, y, 1, 1};
-                uint32_t px = 0;
-                require(SDL_RenderReadPixels(renderer, &pt, SDL_PIXELFORMAT_ARGB8888, &px, 4) == 0,
-                        "cannot read FPS overlay region");
-                if ((px & 0xFFFFFFu) != bg_rgb) return true;
-            }
+        SDL_Rect box{540, 6, 176, 36};
+        std::vector<uint32_t> pixels(static_cast<size_t>(box.w) * static_cast<size_t>(box.h), 0u);
+        require(SDL_RenderReadPixels(renderer, &box, SDL_PIXELFORMAT_ARGB8888,
+                                     pixels.data(), box.w * static_cast<int>(sizeof(uint32_t))) == 0,
+                "cannot read FPS overlay region");
+        for (uint32_t px : pixels) {
+            if ((px & 0xFFFFFFu) != bg_rgb) return true;
         }
         return false;
     };
+    rt.show_ui_toast("", 0);
+    draw();
     require(!read_region_changed(0x102030u), "top-right region should be clean before enabling FPS overlay");
     key(SDLK_F10, window_id);
     rt.poll_events();
     require(read_file_text(cfg_path).find("show_fps_overlay=1") != std::string::npos,
             "F10 did not persist show_fps_overlay=1");
-    for (int i = 0; i < 100; ++i) draw(); // let toggle toast expire so badge sits at top-right y=2
+    rt.show_ui_toast("", 0);
+    draw();
     require(read_region_changed(0x102030u), "FPS overlay did not render after pressing F10");
     key(SDLK_F10, window_id);
     rt.poll_events();
     require(read_file_text(cfg_path).find("show_fps_overlay=0") != std::string::npos,
             "F10 did not persist show_fps_overlay=0");
-    for (int i = 0; i < 100; ++i) draw();
+    rt.show_ui_toast("", 0);
+    draw();
     require(!read_region_changed(0x102030u), "FPS overlay stayed visible after toggling off");
 }
 
