@@ -3805,6 +3805,8 @@ struct UiInputManager {
     std::vector<uint32_t> uploaded_hd;
     bool uploaded_pix_valid = false;
     uint64_t uploaded_scene_sig = 0;
+    std::chrono::steady_clock::time_point last_present_tp = std::chrono::steady_clock::now();
+    uint64_t total_presents = 0;
     FpsOverlayTracker fps_tracker;
 
     UiInputManager() {
@@ -4738,10 +4740,14 @@ struct UiInputManager {
         return sig == 0 ? 1ULL : sig;
     }
 
-    bool can_reuse_uploaded_texture(uint64_t sig, SDL_Texture* tex_hd) const {
-        if (sig == 0 || sig != uploaded_scene_sig) return false;
+    bool has_uploaded_texture(SDL_Texture* tex_hd) const {
         const bool use_hd = (hd_font_mode && tex_hd != nullptr);
         return use_hd ? !uploaded_hd.empty() : uploaded_pix_valid;
+    }
+
+    bool can_reuse_uploaded_texture(uint64_t sig, SDL_Texture* tex_hd) const {
+        if (sig == 0 || sig != uploaded_scene_sig) return false;
+        return has_uploaded_texture(tex_hd);
     }
 
     void present_sdl_frame(SDL_Renderer* ren, SDL_Texture* tex_pix, SDL_Texture* tex_hd,
@@ -4770,18 +4776,21 @@ struct UiInputManager {
                     if (SDL_UpdateTexture(tex_hd, nullptr, display_buf_hd.data(),
                                           src_w * static_cast<int>(sizeof(uint32_t))) == 0) {
                         uploaded_hd.swap(display_buf_hd);
+                        uploaded_pix_valid = false;
                         uploaded_scene_sig = scene_sig;
                     } else {
                         uploaded_hd.clear();
                         uploaded_scene_sig = 0;
                     }
                 } else {
+                    uploaded_pix_valid = false;
                     uploaded_scene_sig = scene_sig;
                 }
             }
         } else {
             if (!reuse_uploaded_texture) {
                 if (SDL_UpdateTexture(tex_pix, nullptr, display_buf, 240 * static_cast<int>(sizeof(uint32_t))) == 0) {
+                    uploaded_hd.clear();
                     uploaded_pix_valid = true;
                     uploaded_scene_sig = scene_sig;
                 } else {
@@ -4807,6 +4816,8 @@ struct UiInputManager {
             SDL_RenderCopy(ren, active_tex, &src_rect, &dst_rect);
             touch.render(ren, overlay_open);
             SDL_RenderPresent(ren);
+            last_present_tp = std::chrono::steady_clock::now();
+            ++total_presents;
             return;
         }
 
@@ -4819,6 +4830,8 @@ struct UiInputManager {
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, active_tex, &src_rect, nullptr);
         SDL_RenderPresent(ren);
+        last_present_tp = std::chrono::steady_clock::now();
+        ++total_presents;
     }
 
     void apply_softbar_geometry(SDL_Window* win, SDL_Renderer* ren, int scale) {
@@ -4973,8 +4986,11 @@ struct UiInputManager {
         autosave_badge_until_ms = 0;
         paused_duration_ms = 0;
         turbo_bonus_ms = 0;
+        uploaded_hd.clear();
         uploaded_pix_valid = false;
         uploaded_scene_sig = 0;
+        last_present_tp = std::chrono::steady_clock::now();
+        total_presents = 0;
         fps_tracker.reset();
         pvp_menu_choice = 0;
         overlay_open_rooms.clear();
@@ -7197,6 +7213,9 @@ struct FrameInterpolator {
                         const uint32_t* current_hd_text, const uint8_t* current_hd_dirty_rows,
                         bool current_hd_any_dirty, int s) {
         tick_start_tp = std::chrono::steady_clock::now();
+        can_interpolate = false;
+        any_motion = false;
+        subframes_presented = 4;
         copy_lock_base(current_fb, current_pix_text, current_hd_text, current_hd_dirty_rows, current_hd_any_dirty, s);
         building_cmds.clear();
         building_coverage = 0;
@@ -7279,7 +7298,10 @@ struct FrameInterpolator {
         tick_unlock_tp = std::chrono::steady_clock::now();
         can_interpolate = false;
         any_motion = false;
-        subframes_presented = 4;
+        // Decouple 60 Hz display cadence from motion interpolation so partial redraws
+        // (e.g. battle rewards popup) and scene transitions/flashes still re-present
+        // the uploaded frame at 60 FPS instead of dropping back to 16 FPS.
+        subframes_presented = enable_interp ? 1 : 4;
 
         if (!enable_interp || prev_cmds.empty() || curr_cmds.empty()) {
             copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
@@ -7457,7 +7479,6 @@ struct FrameInterpolator {
 
         if (matched_count * 5 >= n_curr * 2) {
             can_interpolate = true;
-            subframes_presented = 1; // Sub-frame 1 (alpha = 0.25) presented on unlock
         }
     }
 
@@ -8029,8 +8050,13 @@ bool DojaRuntime::init(const std::string& jar_path, const std::string& sp_path, 
     fb_hd_any_dirty_ = false;
     std::fill(std::begin(fb_pix_text_), std::end(fb_pix_text_), 0u);
     g_ui.fps_tracker.reset();
+    g_ui.uploaded_hd.clear();
     g_ui.uploaded_pix_valid = false;
     g_ui.uploaded_scene_sig = 0;
+    g_ui.last_present_tp = std::chrono::steady_clock::now();
+    g_ui.total_presents = 0;
+    ctm_spin_count_ = 0;
+    ctm_last_poll_ns_ = 0;
 
     g_ft.init(base_dir, asset_dir_);
     g_audio.init_soundfonts(base_dir, asset_dir_);
@@ -9371,6 +9397,8 @@ void DojaRuntime::poll_events() {
 }
 
 void DojaRuntime::present_screen() {
+    ctm_spin_count_ = 0;
+    ctm_last_poll_ns_ = 0;
     ++frame_count_;
     if (pending_tap_ttl_ > 0) --pending_tap_ttl_;
     // Support deterministic synthetic UI hotkeys in --inject-key
@@ -9540,6 +9568,79 @@ void DojaRuntime::present_screen() {
     }
 }
 
+uint64_t DojaRuntime::sdl_present_count() const {
+    return g_ui.total_presents;
+}
+
+bool DojaRuntime::pump_wait_frame(bool allow_compose_framebuffer) {
+    if (fast_forward_ || g_pvp.active() || !g_ui.high_fps_mode || g_ui.overlay_open || g_ui.is_turbo_held()) {
+        return false;
+    }
+    if (!sdl_renderer_ || (!sdl_texture_ && !sdl_texture_hd_)) {
+        return false;
+    }
+    SDL_Window* win = static_cast<SDL_Window*>(sdl_window_);
+    if (win && ((SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) != 0)) {
+        return false;
+    }
+    SDL_Renderer* ren = static_cast<SDL_Renderer*>(sdl_renderer_);
+    SDL_Texture* tex_pix = static_cast<SDL_Texture*>(sdl_texture_);
+    SDL_Texture* tex_hd = static_cast<SDL_Texture*>(sdl_texture_hd_);
+    if (!g_ui.has_uploaded_texture(tex_hd)) {
+        return false;
+    }
+    if (allow_compose_framebuffer) {
+        const bool hide_assist = pvp_match_active_ || pvp_self_test_;
+        uint64_t scene_sig = g_ui.compute_repeat_scene_sig(keypad_state_, hide_assist);
+        if (g_ui.can_reuse_uploaded_texture(scene_sig, tex_hd)) {
+            g_ui.present_sdl_frame(ren, tex_pix, tex_hd, true, true, scene_sig);
+            return true;
+        }
+        // Composing the final framebuffer supersedes any pending motion subframes
+        // so a later Thread.yield() can never step a moving sprite backward.
+        g_interp.can_interpolate = false;
+        g_interp.any_motion = false;
+        g_interp.subframes_presented = 4;
+        g_ui.compose_display_buffer(framebuffer_, fb_pix_text_, fb_hd_text_.data(), hd_scale_, keypad_state_, false,
+                                    hide_assist, fb_hd_dirty_rows_, fb_hd_any_dirty_);
+        g_ui.present_sdl_frame(ren, tex_pix, tex_hd, true, false, scene_sig);
+        return true;
+    }
+    g_ui.present_sdl_frame(ren, tex_pix, tex_hd, true, true, g_ui.uploaded_scene_sig);
+    return true;
+}
+
+void DojaRuntime::throttle_java_clock_spin() {
+    if (fast_forward_ || g_pvp.active() || g_ui.is_turbo_held()) {
+        ctm_spin_count_ = 0;
+        ctm_last_poll_ns_ = 0;
+        return;
+    }
+    auto now_tp = std::chrono::steady_clock::now();
+    int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp.time_since_epoch()).count();
+    if (ctm_last_poll_ns_ == 0 || (now_ns - ctm_last_poll_ns_) > 2'000'000LL) {
+        ctm_spin_count_ = 1;
+    } else if (ctm_spin_count_ < 16) {
+        ++ctm_spin_count_;
+    }
+    if (ctm_spin_count_ >= 16) {
+        // Confirmed tight System.currentTimeMillis() spin-wait loop (e.g. CpCanvas.Wait
+        // or BattleMain's 1800ms post-battle fanfare wait): keep 60 FPS presentation
+        // alive and yield 1ms so handheld CPUs don't peg at 100%.
+        double since_present_ms = std::chrono::duration<double, std::milli>(now_tp - g_ui.last_present_tp).count();
+        if (since_present_ms >= 15.0) {
+            if (!pump_wait_frame(!graphics_locked_)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        now_tp = std::chrono::steady_clock::now();
+        now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp.time_since_epoch()).count();
+    }
+    ctm_last_poll_ns_ = now_ns;
+}
+
 int64_t DojaRuntime::current_time_millis() {
     poll_events();
     if (fast_forward_) {
@@ -9555,6 +9656,8 @@ int64_t DojaRuntime::current_time_millis() {
 }
 
 void DojaRuntime::sleep_ms(int64_t ms) {
+    ctm_spin_count_ = 0;
+    ctm_last_poll_ns_ = 0;
     poll_events();
     if (fast_forward_) return;
     if (g_ui.is_turbo_held() && !g_pvp.active()) {
@@ -9562,12 +9665,58 @@ void DojaRuntime::sleep_ms(int64_t ms) {
         std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(ms, 12)));
         return;
     }
-    if (ms > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    if (ms <= 0) return;
+
+    SDL_Window* win = static_cast<SDL_Window*>(sdl_window_);
+    bool win_minimized = win && ((SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) != 0);
+    SDL_Texture* tex_hd = static_cast<SDL_Texture*>(sdl_texture_hd_);
+    if (!g_pvp.active() && g_ui.high_fps_mode && !win_minimized &&
+        sdl_renderer_ && (sdl_texture_ || sdl_texture_hd_) &&
+        g_ui.has_uploaded_texture(tex_hd) && ms >= 16) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (true) {
+            int64_t paused_before = g_ui.paused_duration_ms;
+            poll_events();
+            if (g_ui.paused_duration_ms > paused_before) {
+                deadline += std::chrono::milliseconds(g_ui.paused_duration_ms - paused_before);
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            if (g_ui.is_turbo_held()) {
+                auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                g_ui.turbo_bonus_ms += std::max<int64_t>(0, rem);
+                break;
+            }
+            double rem_ms = std::chrono::duration<double, std::milli>(deadline - now).count();
+            if (rem_ms < 14.0) {
+                int64_t rem_i = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(rem_ms)));
+                std::this_thread::sleep_for(std::chrono::milliseconds(rem_i));
+                break;
+            }
+            double since_present_ms = std::chrono::duration<double, std::milli>(now - g_ui.last_present_tp).count();
+            if (since_present_ms >= 15.0) {
+                if (!pump_wait_frame(!graphics_locked_)) {
+                    int64_t rem_i = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(rem_ms)));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(rem_i));
+                    break;
+                }
+                now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                rem_ms = std::chrono::duration<double, std::milli>(deadline - now).count();
+                since_present_ms = std::chrono::duration<double, std::milli>(now - g_ui.last_present_tp).count();
+            }
+            int64_t sleep_slice = static_cast<int64_t>(std::ceil(std::clamp(15.0 - since_present_ms, 1.0, 15.0)));
+            int64_t rem_i = std::max<int64_t>(1, static_cast<int64_t>(std::floor(rem_ms)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(sleep_slice, rem_i)));
+        }
+        return;
     }
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
 void DojaRuntime::yield_spin_wait() {
+    ctm_spin_count_ = 0;
+    ctm_last_poll_ns_ = 0;
     auto start_tp = std::chrono::steady_clock::now();
     if (!sdl_window_) {
         // Headless / automated test mode: advance synthetic frame counter so
@@ -9609,7 +9758,10 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
     // 1. java.lang.System / Thread / Object / Boolean
     // ------------------------------------------------------------------------
     if (c == "java/lang/System") {
-        if (m == "currentTimeMillis") return Slot(current_time_millis());
+        if (m == "currentTimeMillis") {
+            throttle_java_clock_spin();
+            return Slot(current_time_millis());
+        }
         if (m == "gc") return Slot(0);
     }
     if (c == "java/lang/Thread") {
@@ -9618,6 +9770,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
             return Slot(0);
         }
         if (m == "yield") {
+            ctm_spin_count_ = 0;
+            ctm_last_poll_ns_ = 0;
             poll_events();
             if (fast_forward_) {
                 return Slot(0);
@@ -9633,7 +9787,7 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
             SDL_Window* ywin = static_cast<SDL_Window*>(sdl_window_);
             bool y_minimized = ywin && ((SDL_GetWindowFlags(ywin) & SDL_WINDOW_MINIMIZED) != 0);
             int max_sf = g_pvp.active() ? 3 : 4;
-            if (!y_minimized && g_ui.high_fps_mode && sdl_renderer_ && (sdl_texture_ || sdl_texture_hd_) &&
+            if (!graphics_locked_ && !y_minimized && g_ui.high_fps_mode && sdl_renderer_ && (sdl_texture_ || sdl_texture_hd_) &&
                 g_interp.subframes_presented < max_sf) {
                 auto now_tp = std::chrono::steady_clock::now();
                 double elapsed_ms = std::chrono::duration<double, std::milli>(now_tp - g_interp.tick_unlock_tp).count();
@@ -10155,6 +10309,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
         if (suppress_av_) return Slot(0);
         if (m == "lock") {
             graphics_locked_ = true;
+            ctm_spin_count_ = 0;
+            ctm_last_poll_ns_ = 0;
             if (gfx.target_image == 0) {
                 g_interp.on_screen_lock(framebuffer_, fb_pix_text_, fb_hd_text_.data(),
                                         fb_hd_dirty_rows_, fb_hd_any_dirty_, hd_scale_);

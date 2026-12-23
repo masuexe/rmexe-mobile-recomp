@@ -291,6 +291,7 @@ public:
     void set_current_app(Ref app) { current_app_ref_ = app; }
     Ref current_canvas() const { return current_canvas_ref_; }
     int frame_count() const { return frame_count_; }
+    uint64_t sdl_present_count() const;
     uint32_t* framebuffer() { return framebuffer_; }
 
     // Online PvP & GGPO Rollback host hooks
@@ -450,6 +451,11 @@ private:
     int pending_tap_x_ = -1;
     int pending_tap_y_ = -1;
     int pending_tap_ttl_ = 0;
+    int ctm_spin_count_ = 0;
+    int64_t ctm_last_poll_ns_ = 0;
+
+    bool pump_wait_frame(bool allow_compose_framebuffer);
+    void throttle_java_clock_spin();
 
     // SDL handles (opaque pointers to avoid polluting generated code with SDL headers)
     void* sdl_window_ = nullptr;

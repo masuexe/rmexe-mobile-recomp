@@ -115,6 +115,139 @@ void check_backdrop(rmexe::DojaRuntime& rt, SDL_Renderer* renderer, Uint32 windo
     rt.show_ui_toast("", 0);
     draw();
     require(!read_region_changed(0x102030u), "FPS overlay stayed visible after toggling off");
+
+    // Verify 60 FPS repeat-frame cadence survives non-interpolable frames (partial
+    // redraws like the 190x127 battle rewards popup, scene/command-count transitions)
+    // and blocking waits (Thread.sleep and tight System.currentTimeMillis spin-waits),
+    // while 15 FPS mode stays at 1 present per logic tick and locked sleeps never leak
+    // half-drawn framebuffer contents.
+    auto run_yield_window = [&](int duration_ms) {
+        auto end_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(duration_ms);
+        while (std::chrono::steady_clock::now() < end_tp) {
+            rt.invoke_external("java/lang/Thread", "yield", "()V", nullptr, 0);
+        }
+    };
+    auto lock_gfx = [&]() {
+        Slot gargs[]{Slot(graphics)};
+        rt.invoke_external("com/nttdocomo/ui/Graphics", "lock", "()V", gargs, 1);
+    };
+    auto unlock_gfx = [&]() {
+        Slot uargs[]{Slot(graphics), Slot(1)};
+        rt.invoke_external("com/nttdocomo/ui/Graphics", "unlock", "(Z)V", uargs, 2);
+    };
+    auto set_rgb = [&](int r, int g, int b) {
+        Slot cargs[]{Slot(r), Slot(g), Slot(b)};
+        int32_t col = rt.invoke_external("com/nttdocomo/ui/Graphics", "getColorOfRGB", "(III)I", cargs, 3).i;
+        Slot sargs[]{Slot(graphics), Slot(col)};
+        rt.invoke_external("com/nttdocomo/ui/Graphics", "setColor", "(I)V", sargs, 2);
+    };
+    auto fill_rect = [&](int x, int y, int w, int h) {
+        Slot rargs[]{Slot(graphics), Slot(x), Slot(y), Slot(w), Slot(h)};
+        rt.invoke_external("com/nttdocomo/ui/Graphics", "fillRect", "(IIII)V", rargs, 5);
+    };
+
+    // 1) Partial redraw (190x127 = 24,130 px < 240*160 coverage threshold).
+    // Tolerate scheduler timer slack by asserting repeat subframes fire (> 1 per tick).
+    uint64_t p0 = rt.sdl_present_count();
+    lock_gfx();
+    set_rgb(0x22, 0x44, 0x66);
+    fill_rect(24, 63, 190, 127);
+    unlock_gfx();
+    run_yield_window(55);
+    require(rt.sdl_present_count() - p0 >= 3,
+            "partial redraw (rewards popup) failed to maintain 60 FPS repeat presents");
+    require(read_pixel() == 0x224466u, "partial redraw color mismatch");
+
+    // 1b) Mid-frame Thread.yield() while Graphics is locked + active toast must NOT
+    // expose half-drawn framebuffer contents before unlock().
+    lock_gfx();
+    set_rgb(0xFF, 0x00, 0xFF);
+    fill_rect(0, 0, 240, 240);
+    rt.show_ui_toast("LOCKED_CHECK", 30);
+    run_yield_window(35);
+    require(read_pixel() == 0x224466u,
+            "Thread.yield while Graphics locked exposed half-drawn framebuffer");
+    rt.show_ui_toast("", 0);
+    unlock_gfx();
+
+    // 2) Command-count transition spike (can_interpolate == false).
+    uint64_t p1 = rt.sdl_present_count();
+    lock_gfx();
+    set_rgb(0x33, 0x55, 0x77);
+    fill_rect(0, 0, 240, 240);
+    for (int i = 0; i < 30; ++i) {
+        fill_rect(i * 4, 0, 2, 20);
+    }
+    unlock_gfx();
+    run_yield_window(55);
+    require(rt.sdl_present_count() - p1 >= 3,
+            "transition command-count spike failed to maintain 60 FPS repeat presents");
+
+    // 3) Locked Thread.sleep(120) pumps repeat frames without exposing half-drawn pixels.
+    lock_gfx();
+    set_rgb(0x44, 0x66, 0x88);
+    fill_rect(0, 0, 240, 240);
+    unlock_gfx();
+    require(read_pixel() == 0x446688u, "clean pre-sleep backdrop mismatch");
+    uint64_t p2 = rt.sdl_present_count();
+    lock_gfx();
+    set_rgb(0xFF, 0x00, 0xFF);
+    fill_rect(0, 0, 240, 240); // Half-drawn sentinel while Graphics is locked.
+    Slot sleep_arg[]{Slot(int64_t{120})};
+    rt.invoke_external("java/lang/Thread", "sleep", "(J)V", sleep_arg, 1);
+    require(rt.sdl_present_count() - p2 >= 3,
+            "locked Thread.sleep failed to pump 60 FPS repeat frames");
+    require(read_pixel() == 0x446688u,
+            "locked Thread.sleep exposed half-drawn framebuffer pixels");
+    unlock_gfx();
+
+    // 4) Tight System.currentTimeMillis() spin-wait pumps repeat frames, and on a
+    // moving interpolated scene it retires pending subframes so a later yield cannot
+    // step the sprite backward.
+    auto read_at = [&](int px, int py) {
+        SDL_Rect r{px * 3 + 1, py * 3 + 1, 1, 1};
+        uint32_t pixel = 0;
+        require(SDL_RenderReadPixels(renderer, &r, SDL_PIXELFORMAT_ARGB8888, &pixel, 4) == 0,
+                "cannot read moving sprite pixel");
+        return pixel & 0xFFFFFFu;
+    };
+    lock_gfx();
+    set_rgb(0x10, 0x10, 0x10);
+    fill_rect(0, 0, 240, 240);
+    set_rgb(0x00, 0xFF, 0x00);
+    fill_rect(40, 100, 16, 16);
+    unlock_gfx();
+    lock_gfx();
+    set_rgb(0x10, 0x10, 0x10);
+    fill_rect(0, 0, 240, 240);
+    set_rgb(0x00, 0xFF, 0x00);
+    fill_rect(56, 100, 16, 16); // Moved +16 px -> active motion interpolation.
+    unlock_gfx();
+    uint64_t p3 = rt.sdl_present_count();
+    int64_t t0 = rt.invoke_external("java/lang/System", "currentTimeMillis", "()J", nullptr, 0).j;
+    while (rt.invoke_external("java/lang/System", "currentTimeMillis", "()J", nullptr, 0).j - t0 < 120) {
+    }
+    require(rt.sdl_present_count() - p3 >= 3,
+            "tight currentTimeMillis spin-wait failed to pump 60 FPS repeat frames");
+    require(read_at(64, 108) == 0x00FF00u,
+            "spin-wait pump did not settle moving sprite at final position");
+    rt.invoke_external("java/lang/Thread", "yield", "()V", nullptr, 0);
+    require(read_at(64, 108) == 0x00FF00u,
+            "Thread.yield after spin-wait pump stepped moving sprite backward");
+
+    // 5) 15 FPS original mode presents only once per logic tick.
+    key(SDLK_F3, window_id);
+    rt.poll_events();
+    uint64_t p4 = rt.sdl_present_count();
+    lock_gfx();
+    set_rgb(0x10, 0x20, 0x30);
+    fill_rect(24, 63, 190, 127);
+    unlock_gfx();
+    run_yield_window(55);
+    require(rt.sdl_present_count() - p4 == 1,
+            "15 FPS mode unexpectedly presented extra subframes");
+    key(SDLK_F3, window_id);
+    rt.poll_events();
 }
 
 } // namespace
