@@ -5,7 +5,7 @@ Static AOT Recompiler (`JVM .class` $\rightarrow$ `C++20`) and Native SDL2 Runti
 - ***Rockman EXE: Phantom of Network*** (*MegaMan Battle Network: Phantom of Network*, 2004–2009)
 - ***Rockman EXE: Legend of Network*** (*MegaMan Battle Network: Legend of Network*, 2006–2009)
 
-Supports both the **original Japanese releases** (`PoN_jp`, `LoN_jp`) and the **English fan-translated patches** (`PoN`, `LoN`), compiling each `.jar` ahead-of-time into a standalone native executable with zero external JVM or DoJa emulator dependencies.
+Supports both the **original Japanese releases** (`PoN_jp`, `LoN_jp`) and the **English fan-translated patches** (`PoN`, `LoN`, by [The Rockman EXE Zone (TREZ)](https://www.therockmanexezone.com/)), compiling each `.jar` ahead-of-time into a standalone native executable with zero external JVM or DoJa emulator dependencies.
 
 ---
 
@@ -198,4 +198,5 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the complete engineering design.
 
 - **License**: The original source code in this repository is licensed under the [MIT License](LICENSE).
 - **Third-Party Libraries**: Embedded [`common/stb_truetype.h`](common/stb_truetype.h) is dual-licensed under the MIT License / Public Domain. External dependencies (`SDL2`, `zlib`) retain their respective licenses.
+- **English Fan Translations**: Support for the English versions (`PoN`, `LoN`) targets the fan-translated patches created by [The Rockman EXE Zone (TREZ)](https://www.therockmanexezone.com/). This project is not affiliated with or endorsed by TREZ, and does not distribute their translation patches or game files.
 - **Disclaimer**: This project is an independent, clean-room static recompiler and runtime and is not affiliated with, endorsed by, or associated with Capcom Co., Ltd. *Rockman EXE* / *MegaMan Battle Network* is a trademark of Capcom Co., Ltd. This repository contains no copyrighted game code or assets; users must supply their own legally obtained files.
