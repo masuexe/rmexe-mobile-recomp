@@ -16,6 +16,9 @@ void set_custom_sav_path(const std::string& sav_path);
 // Override 60 FPS / 15 FPS presentation mode if explicitly passed via --fps
 void set_cli_fps_override(int fps);
 
+// Override 60 Hz GBA-Feel Mode (Mode B) if explicitly passed via --gba-feel / --fps gba
+void set_cli_gba_feel(bool enabled);
+
 // Override on-screen FPS diagnostic overlay if explicitly passed via --show-fps
 void set_cli_show_fps(bool enabled);
 

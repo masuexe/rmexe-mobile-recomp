@@ -308,6 +308,30 @@ public:
     bool assist_self_test() const { return assist_self_test_; }
     void set_autosave_self_test(bool en) { autosave_self_test_ = en; }
     bool autosave_self_test() const { return autosave_self_test_; }
+    void set_gba_feel_self_test(bool en) { gba_feel_self_test_ = en; }
+    bool gba_feel_self_test() const { return gba_feel_self_test_; }
+    void set_gba_feel_force_test(bool en) { gba_feel_force_test_ = en; }
+    bool gba_feel_active() const;
+    int32_t pace_gba_60hz_interval_ms();
+    void reset_gba_60hz_pacer();
+    void interp_push_exclude();
+    void interp_pop_exclude();
+    void interp_set_entity_group(uint16_t group_id, bool is_anchor);
+    void interp_set_subtick_phase(bool active, int phase);
+    void interp_test_set_subtick(bool active, int phase);
+    bool interp_test_world_any_motion() const;
+    void push_buffered_key(int doja_key);
+    int32_t peek_buffered_dir() const;
+    int32_t consume_buffered_dir();
+    bool consume_buffered_select();
+    int32_t consume_buffered_softkey();
+    int32_t consume_buffered_other();
+    void clear_input_buffer();
+    void tick_input_buffer_ttl();
+    int32_t current_keypad_state() const {
+        return keypad_override_enabled_ ? keypad_override_mask_ : keypad_state_;
+    }
+    void set_keypad_mask_out(int32_t mask_out) { keypad_mask_out_ = mask_out; }
     bool auto_save_enabled() const;
     void set_auto_save_enabled(bool en);
     bool has_manual_save() const;
@@ -348,6 +372,10 @@ public:
     void save_combat_snapshot(FastCombatSnapshot& out, size_t min_ref = 1) const;
     void restore_combat_snapshot(const FastCombatSnapshot& in);
     size_t heap_size() const { return heap_.size(); }
+    size_t heap_mark() const { return heap_.size(); }
+    void heap_rewind(size_t mark) {
+        if (mark <= heap_.size()) heap_.resize(mark);
+    }
     Ref audio_presenter_sound_ref(Ref ap_ref) const;
     int last_played_port_sound_id(int port) const;
 
@@ -444,15 +472,29 @@ private:
     bool pvp_auto_bot_ = false;
     bool assist_self_test_ = false;
     bool autosave_self_test_ = false;
+    bool gba_feel_self_test_ = false;
+    bool gba_feel_force_test_ = false;
     bool suppress_av_ = false;
     int sp_batch_depth_ = 0;
     bool keypad_override_enabled_ = false;
     int32_t keypad_override_mask_ = 0;
+    int32_t keypad_mask_out_ = 0;
+    // Per-channel short-TTL input buffer (prevents single-slot CpCanvas.key drops)
+    int32_t buf_dir_key_ = 0;
+    int buf_dir_ttl_ = 0;
+    bool buf_select_ = false;
+    int buf_select_ttl_ = 0;
+    int32_t buf_soft_key_ = 0;
+    int buf_soft_ttl_ = 0;
+    int32_t buf_other_key_ = 0;
+    int buf_other_ttl_ = 0;
     int pending_tap_x_ = -1;
     int pending_tap_y_ = -1;
     int pending_tap_ttl_ = 0;
     int ctm_spin_count_ = 0;
     int64_t ctm_last_poll_ns_ = 0;
+    bool gba_pacer_active_ = false;
+    int64_t gba_pacer_next_ns_ = 0;
 
     bool pump_wait_frame(bool allow_compose_framebuffer);
     void throttle_java_clock_spin();

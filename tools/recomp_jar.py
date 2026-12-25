@@ -497,6 +497,14 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                 "static void assist_on_battle_tip_touch(DojaRuntime& rt);",
                 "static void assist_run_self_test(DojaRuntime& rt, Ref cp);",
                 "static void autosave_run_self_test(DojaRuntime& rt, Ref cp);",
+                "",
+                "// 60 Hz GBA-Feel Mode (Mode B) hooks (implemented in gba_feel_engine.inl)",
+                "static int32_t gba_feel_frame_interval_ms(DojaRuntime& rt, int32_t default_ms);",
+                "static bool gba_feel_should_increment_game_cnt(DojaRuntime& rt);",
+                "static void gba_feel_on_panel_draw2(DojaRuntime& rt, Ref panel_obj);",
+                "static uint16_t gba_feel_ene_interp_group(DojaRuntime& rt, Ref ene_obj);",
+                "static bool gba_feel_tick_override(DojaRuntime& rt, Ref cp);",
+                "static void gba_feel_run_self_test(DojaRuntime& rt, Ref cp);",
             ]
         )
 
@@ -537,6 +545,13 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
         "title2_continue": 0,
         "title2_after_load": 0,
         "save_reset": 0,
+    }
+    gba_feel_hooks = {
+        "exe_interval": 0,
+        "exe_game_cnt": 0,
+        "rock_exclude": 0,
+        "panel_draw2": 0,
+        "ene_group": 0,
     }
     spin_wait_yield_count = 0
 
@@ -618,6 +633,27 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                 lines.append("    if (assist_should_block_ranking_upload(rt)) return -999;")
             if is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "BattleTip", "()V"):
                 lines.append("    assist_on_battle_tip_touch(rt);")
+            if is_pvp and (cls_name, m.name, m.descriptor) in (
+                ("app/Rock", "Draw", "(I)V"),
+                ("app/Rock", "HpDraw", "(II)V"),
+                ("app/Rock", "TipDraw", "()V"),
+                ("app/Rock", "WanaDraw", "()V"),
+                ("app/Rock", "ArmDraw", "()V"),
+            ):
+                gba_feel_hooks["rock_exclude"] += 1
+                lines.append("    struct GbaFeelExcludeGuard { DojaRuntime& r; explicit GbaFeelExcludeGuard(DojaRuntime& x) : r(x) { r.interp_push_exclude(); } ~GbaFeelExcludeGuard() { r.interp_pop_exclude(); } } gba_excl_guard(rt);")
+            if is_pvp and (cls_name, m.name, m.descriptor) == ("app/BtPanel", "Draw2", "()V"):
+                gba_feel_hooks["panel_draw2"] += 1
+                lines.append("    gba_feel_on_panel_draw2(rt, loc[0].r);")
+            if is_pvp and (cls_name, m.name, m.descriptor) in (
+                ("app/Ene", "Draw", "(I)V"),
+                ("app/Ene", "HpDraw", "()V"),
+            ):
+                gba_feel_hooks["ene_group"] += 1
+                is_anchor = "true" if m.name == "HpDraw" else "false"
+                lines.append(
+                    f"    struct GbaFeelEneGroupGuard {{ DojaRuntime& r; explicit GbaFeelEneGroupGuard(DojaRuntime& x, Ref e) : r(x) {{ r.interp_set_entity_group(gba_feel_ene_interp_group(x, e), {is_anchor}); }} ~GbaFeelEneGroupGuard() {{ r.interp_set_entity_group(0, false); }} }} gba_ene_group_guard(rt, loc[0].r);"
+                )
 
             is_cp_exe = is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "exe", "()V")
             is_rock_draw = is_pvp and (cls_name, m.name, m.descriptor) == ("app/Rock", "Draw", "(I)V")
@@ -810,7 +846,11 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                     lines.append(f"        loc[{v_idx}].i += {inc};")
                     pc += 3
                 elif op == 0x85:  # i2l
-                    lines.append("        push_j(static_cast<int64_t>(pop_i()));")
+                    if is_cp_exe:
+                        gba_feel_hooks["exe_interval"] += 1
+                        lines.append("        push_j(static_cast<int64_t>(gba_feel_frame_interval_ms(rt, pop_i())));")
+                    else:
+                        lines.append("        push_j(static_cast<int64_t>(pop_i()));")
                     pc += 1
                 elif op == 0x88:  # l2i
                     lines.append("        push_i(static_cast<int32_t>(pop_j()));")
@@ -926,6 +966,9 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                     c_var = static_fields[ref]
                     if ref[2] in ("J", "D"):
                         lines.append(f"        {c_var} = pop_j();")
+                    elif is_cp_exe and ref == ("app/CpCanvas", "game_cnt", "I"):
+                        gba_feel_hooks["exe_game_cnt"] += 1
+                        lines.append(f"        {{ int32_t next_gc = pop_i(); if (gba_feel_should_increment_game_cnt(rt)) {c_var} = next_gc; }}")
                     else:
                         lines.append(f"        {c_var} = pop_i();")
                     if (
@@ -1029,8 +1072,10 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                             seen_exe_gfx_lock = True
                             lines.append("        if (rt.assist_self_test()) assist_run_self_test(rt, loc[0].r);")
                             lines.append("        if (rt.autosave_self_test()) autosave_run_self_test(rt, loc[0].r);")
+                            lines.append("        if (rt.gba_feel_self_test()) gba_feel_run_self_test(rt, loc[0].r);")
                             lines.append(f"        if ({pvp_prefix}_tick_override(rt, loc[0].r)) goto pvp_exe_frame_join;")
                             lines.append("        assist_on_frame_tick(rt, loc[0].r);")
+                            lines.append("        if (gba_feel_tick_override(rt, loc[0].r)) goto pvp_exe_frame_join;")
                     pc += 5 if op == 0xB9 else 3
                 elif op == 0xBB:  # new
                     c_idx = struct.unpack_from(">H", code, pc + 1)[0]
@@ -1157,9 +1202,17 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
             assert assist_hooks["rank_up_call"] == 1, f"Assist hook rank_up_call mismatch: {assist_hooks}"
         if is_lon_pvp:
             assert spin_wait_yield_count == 4, f"Expected 4 spin-wait yields in LoN, got {spin_wait_yield_count}"
+        assert gba_feel_hooks["exe_interval"] == 1, f"GBA-Feel exe_interval hook mismatch: {gba_feel_hooks}"
+        assert gba_feel_hooks["exe_game_cnt"] == 1, f"GBA-Feel exe_game_cnt hook mismatch: {gba_feel_hooks}"
+        assert gba_feel_hooks["rock_exclude"] >= 4, f"GBA-Feel rock_exclude hook mismatch: {gba_feel_hooks}"
+        assert gba_feel_hooks["panel_draw2"] == 1, f"GBA-Feel panel_draw2 hook mismatch: {gba_feel_hooks}"
+        assert gba_feel_hooks["ene_group"] == 2, f"GBA-Feel ene_group hook mismatch: {gba_feel_hooks}"
+        if ("app/CpCanvas", "drawImgMapBG", "(I)V") in defined_methods:
+            lines.append("#define RMEXE_HAS_DRAW_IMG_MAP_BG 1")
         lines.extend(
             [
                 '#include "assist_engine.inl"',
+                '#include "gba_feel_engine.inl"',
                 f'#include "{pvp_inl}"',
                 "",
             ]
@@ -1177,6 +1230,7 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
         pvp_ns = "pvp_pon" if is_pon_pvp else "pvp_lon"
         lines.append("    g_assist_state = AssistLocalState{};")
         lines.append("    g_autosave_state = AutosaveLocalState{};")
+        lines.append("    g_gba_feel = GbaFeelLocalState{};")
         lines.append(f"    {pvp_ns}::g_pvp_eng = {pvp_ns}::PvpEngineState{{}};")
     for cls_name in sorted(classes.keys()):
         clinit_key = (cls_name, "<clinit>", "()V")

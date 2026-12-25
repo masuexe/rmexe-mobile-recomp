@@ -103,6 +103,10 @@ int main(int argc, char** argv) {
             headless = true;
             fast_forward = true;
             rt.set_autosave_self_test(true);
+        } else if (arg == "--gba-feel-self-test") {
+            headless = true;
+            fast_forward = true;
+            rt.set_gba_feel_self_test(true);
         } else if (arg == "--buster-mult" && i + 1 < argc) {
             rmexe::set_cli_assist_buster_mult(std::atoi(argv[++i]));
         } else if (arg == "--damage-pct" && i + 1 < argc) {
@@ -134,8 +138,19 @@ int main(int argc, char** argv) {
         } else if (arg == "--scale" && i + 1 < argc) {
             scale = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--fps" && i + 1 < argc) {
-            fps = std::max(15, std::atoi(argv[++i]));
-            rmexe::set_cli_fps_override(fps);
+            std::string fval = argv[++i];
+            if (fval == "gba" || fval == "GBA" || fval == "gba-feel") {
+                fps = 60;
+                rmexe::set_cli_fps_override(60);
+                rmexe::set_cli_gba_feel(true);
+            } else {
+                fps = std::max(15, std::atoi(fval.c_str()));
+                rmexe::set_cli_fps_override(fps);
+            }
+        } else if (arg == "--gba-feel") {
+            fps = 60;
+            rmexe::set_cli_fps_override(60);
+            rmexe::set_cli_gba_feel(true);
         } else if (arg == "--show-fps") {
             rmexe::set_cli_show_fps(true);
         } else if (arg == "--lang" && i + 1 < argc) {
@@ -211,6 +226,7 @@ int main(int argc, char** argv) {
                       << "  --pvp-auto-bot        Drive automated PvP inputs in --pvp-create/--pvp-join\n"
                       << "  --assist-self-test    Run headless Assist/QoL cheat & PvP isolation suite\n"
                       << "  --autosave-self-test  Run headless Auto-Save / Manual-Save dual-slot verification suite\n"
+                      << "  --gba-feel-self-test  Run headless 60 Hz GBA-Feel Mode & PvP isolation suite\n"
                       << "  --buster-mult <N>     Buster damage multiplier (1..9999)\n"
                       << "  --damage-pct <N>      Incoming damage percentage (0..500)\n"
                       << "  --encounter-pct <N>   Encounter rate percentage (0..10000)\n"
@@ -227,7 +243,8 @@ int main(int argc, char** argv) {
                       << "  --uid <id>            Override subscriber UID for cloud saves/rankings\n"
                       << "  --name <nick>         Override player nickname   (up to 12 ASCII chars)\n"
                       << "  --scale <int>         Window scale factor (default: 3 -> 720x780)\n"
-                      << "  --fps <int>           Target render FPS (default: 60)\n"
+                      << "  --fps <15|60|gba>     Target FPS mode (default: 60; gba = 60 Hz GBA-Feel)\n"
+                      << "  --gba-feel            Enable 60 Hz GBA-Feel Mode (Mode B)\n"
                       << "  --show-fps            Show on-screen FPS and frame-pacing overlay\n"
                       << "  --lang <mode>         Language overlay mode (JP ROM): auto, zh, orig (jp)\n"
                       << "  --translation <path>  Path to Chinese translation JSON file\n"

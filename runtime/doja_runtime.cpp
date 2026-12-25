@@ -3721,7 +3721,8 @@ struct UiInputManager {
     std::string asset_dir;
     std::string data_dir;
     bool show_softkey_bar = true;
-    bool high_fps_mode = true; // true = 60 FPS smooth interpolation, false = 15 FPS original flip-phone rate
+    bool high_fps_mode = true; // true = 60 FPS (Interp or GBA-Feel), false = 15 FPS original flip-phone rate
+    bool gba_feel_mode = false; // true (with high_fps_mode) = Mode B: 60 Hz GBA-Feel sub-tick mode
     bool show_fps_overlay = false;
     bool hd_font_mode = true;  // true = native window-resolution HD smooth font (default), false = 12px pixel font
     std::string hd_font_name;
@@ -3752,6 +3753,8 @@ struct UiInputManager {
     bool cli_online_mode = false;
     bool has_cli_fps_override = false;
     bool cli_high_fps_mode = true;
+    bool has_cli_gba_feel = false;
+    bool cli_gba_feel = false;
     bool has_cli_show_fps = false;
     bool cli_show_fps = false;
     bool has_cli_font_mode = false;
@@ -4019,6 +4022,11 @@ struct UiInputManager {
         }
         if (has_cli_fps_override) {
             high_fps_mode = cli_high_fps_mode;
+            if (!high_fps_mode) gba_feel_mode = false;
+        }
+        if (has_cli_gba_feel) {
+            gba_feel_mode = cli_gba_feel;
+            if (gba_feel_mode) high_fps_mode = true;
         }
         if (has_cli_show_fps) {
             show_fps_overlay = cli_show_fps;
@@ -4092,7 +4100,12 @@ struct UiInputManager {
             } else if (key == "show_softkey_bar") {
                 show_softkey_bar = (std::atoi(val.c_str()) != 0);
             } else if (key == "high_fps_mode") {
-                high_fps_mode = (std::atoi(val.c_str()) != 0);
+                int v = std::atoi(val.c_str());
+                high_fps_mode = (v != 0);
+                gba_feel_mode = (v >= 2);
+            } else if (key == "gba_feel_mode") {
+                gba_feel_mode = (std::atoi(val.c_str()) != 0);
+                if (gba_feel_mode) high_fps_mode = true;
             } else if (key == "show_fps_overlay") {
                 show_fps_overlay = (std::atoi(val.c_str()) != 0);
             } else if (key == "hd_font_mode") {
@@ -4202,7 +4215,8 @@ struct UiInputManager {
         out << "# rmexe-mobile-recomp keybindings, frame rate, network & emulator settings\n";
         out << "master_volume=" << master_vol << "\n";
         out << "muted=" << (is_muted ? 1 : 0) << "\n";
-        out << "high_fps_mode=" << (high_fps_mode ? 1 : 0) << "\n";
+        int cfg_fps_val = !high_fps_mode ? 0 : (gba_feel_mode ? 2 : 1);
+        out << "high_fps_mode=" << cfg_fps_val << "\n";
         out << "show_fps_overlay=" << (show_fps_overlay ? 1 : 0) << "\n";
         out << "hd_font_mode=" << (hd_font_mode ? 1 : 0) << "\n";
         if (!hd_font_name.empty()) out << "hd_font=" << hd_font_name << "\n";
@@ -5257,12 +5271,25 @@ struct UiInputManager {
         show_toast(prefix + dname + " (" + std::to_string(pos) + "/" + std::to_string(total) + ")", 95);
     }
 
-    void toggle_fps_mode() {
-        high_fps_mode = !high_fps_mode;
+    void toggle_fps_mode(int dir = 1) {
+        // Cycle: Interp60 (1) -> Original15 (0) -> GbaFeel60 (2) -> Interp60 (1)
+        int cur = !high_fps_mode ? 0 : (gba_feel_mode ? 2 : 1);
+        int next = cur;
+        if (dir >= 0) {
+            next = (cur == 1) ? 0 : (cur == 0 ? 2 : 1);
+        } else {
+            next = (cur == 1) ? 2 : (cur == 2 ? 0 : 1);
+        }
+        high_fps_mode = (next != 0);
+        gba_feel_mode = (next == 2);
         save_config();
-        show_toast(high_fps_mode
-            ? tr("帧率模式: 60 FPS (丝滑插值)", "FPS: 60 FPS (補間あり)", "FPS: 60 FPS (Smooth)")
-            : tr("帧率模式: 15 FPS (原版帧率)", "FPS: 15 FPS (オリジナル)", "FPS: 15 FPS (Original)"), 90);
+        if (next == 2) {
+            show_toast(tr("帧率模式: 60 Hz (GBA手感)", "FPS: 60 Hz (GBA操作)", "FPS: 60 Hz (GBA Feel)"), 90);
+        } else if (next == 1) {
+            show_toast(tr("帧率模式: 60 FPS (画面插值)", "FPS: 60 FPS (補間あり)", "FPS: 60 FPS (Smooth)"), 90);
+        } else {
+            show_toast(tr("帧率模式: 15 FPS (原版帧率)", "FPS: 15 FPS (オリジナル)", "FPS: 15 FPS (Original)"), 90);
+        }
     }
 
     void toggle_fps_overlay() {
@@ -5899,7 +5926,7 @@ struct UiInputManager {
                 } else if (overlay_sel_row == 6) {
                     cycle_audio_synth(dir);
                 } else if (overlay_sel_row == 7) {
-                    toggle_fps_mode();
+                    toggle_fps_mode(dir);
                 } else if (overlay_sel_row == 8) {
                     toggle_fps_overlay();
                 } else if (overlay_sel_row == 9) {
@@ -5958,7 +5985,7 @@ struct UiInputManager {
                 } else if (overlay_sel_row == 6) {
                     cycle_audio_synth(1);
                 } else if (overlay_sel_row == 7) {
-                    toggle_fps_mode();
+                    toggle_fps_mode(1);
                 } else if (overlay_sel_row == 8) {
                     toggle_fps_overlay();
                 } else if (overlay_sel_row == 9) {
@@ -6447,10 +6474,19 @@ struct UiInputManager {
                 ui_draw_text(astr, ax, ry + 12, sf2_on ? 0xFF88FFAAu : 0xFFFFD874u);
             } else if (r == 7) {
                 ui_draw_text(tr("帧率模式", "FPS設定", "Frame Rate"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
-                std::string fstr = high_fps_mode
-                    ? tr("< 60 FPS 丝滑插值 >", "< 60 FPS (補間) >", "< 60 FPS (Smooth) >")
-                    : tr("< 15 FPS 原版帧率 >", "< 15 FPS (標準) >", "< 15 FPS (Orig) >");
-                ui_draw_text(fstr, 84, ry + 12, high_fps_mode ? 0xFF88FFAAu : 0xFFFFD874u);
+                std::string fstr;
+                uint32_t fcol = 0xFFFFD874u;
+                if (!high_fps_mode) {
+                    fstr = tr("< 15 FPS 原版帧率 >", "< 15 FPS (標準) >", "< 15 FPS (Orig) >");
+                    fcol = 0xFFFFD874u;
+                } else if (gba_feel_mode) {
+                    fstr = tr("< 60 Hz GBA手感 >", "< 60 Hz (GBA操作) >", "< 60 Hz (GBA Feel) >");
+                    fcol = 0xFF74EEFFu;
+                } else {
+                    fstr = tr("< 60 FPS 画面插值 >", "< 60 FPS (補間) >", "< 60 FPS (Smooth) >");
+                    fcol = 0xFF88FFAAu;
+                }
+                ui_draw_text(fstr, 84, ry + 12, fcol);
             } else if (r == 8) {
                 ui_draw_text(tr("FPS显示", "FPS表示", "FPS Overlay"), 8, ry + 12, is_sel ? 0xFFFFFFFFu : 0xFFD0DCF0u);
                 std::string ostr = show_fps_overlay
@@ -7128,6 +7164,9 @@ struct FrameInterpolator {
         std::string text;
         int prev_dx = 0, prev_dy = 0;
         bool has_match = false;
+        bool exclude_interp = false;
+        uint16_t interp_group = 0;   // 0 = ungrouped; >0 = rigid entity group (e.g. Ene[0..2] body + HP)
+        bool interp_anchor = false;  // Authoritative world-position anchor within group (e.g. Ene.HpDraw)
     };
 
     std::unordered_map<Ref, uint32_t> img_gen;
@@ -7146,6 +7185,16 @@ struct FrameInterpolator {
     std::vector<DrawCmd> prev_cmds;
     std::vector<DrawCmd> curr_cmds;
     std::vector<DrawCmd> building_cmds;
+    // Mode B (60 Hz sub-tick) world logic-tick boundary snapshots (updated ONLY at subtick_phase == 0)
+    std::vector<DrawCmd> world_prev_cmds;
+    std::vector<DrawCmd> world_curr_cmds;
+    bool world_can_interpolate = false;
+    bool world_any_motion = false;
+    bool subtick_active = false;
+    int subtick_phase = 0;
+    int exclude_depth = 0;
+    uint16_t active_group = 0;
+    bool active_anchor = false;
     int building_coverage = 0;
 
     bool capturing = false;
@@ -7160,6 +7209,15 @@ struct FrameInterpolator {
         prev_cmds.clear();
         curr_cmds.clear();
         building_cmds.clear();
+        world_prev_cmds.clear();
+        world_curr_cmds.clear();
+        world_can_interpolate = false;
+        world_any_motion = false;
+        subtick_active = false;
+        subtick_phase = 0;
+        exclude_depth = 0;
+        active_group = 0;
+        active_anchor = false;
         building_coverage = 0;
         capturing = false;
         test_capture_override = false;
@@ -7216,6 +7274,11 @@ struct FrameInterpolator {
         can_interpolate = false;
         any_motion = false;
         subframes_presented = 4;
+        subtick_active = false;
+        subtick_phase = 0;
+        exclude_depth = 0;
+        active_group = 0;
+        active_anchor = false;
         copy_lock_base(current_fb, current_pix_text, current_hd_text, current_hd_dirty_rows, current_hd_any_dirty, s);
         building_cmds.clear();
         building_coverage = 0;
@@ -7235,6 +7298,9 @@ struct FrameInterpolator {
         DrawCmd c{};
         c.kind = fill ? CmdKind::FillRect : CmdKind::DrawRect;
         c.dx = rx; c.dy = ry; c.dw = rw; c.dh = rh; c.color = col;
+        c.exclude_interp = (exclude_depth > 0);
+        c.interp_group = active_group;
+        c.interp_anchor = active_anchor;
         building_cmds.push_back(std::move(c));
         if (fill) add_coverage(rx, ry, rw, rh);
     }
@@ -7249,6 +7315,9 @@ struct FrameInterpolator {
         c.sx = sx; c.sy = sy; c.sw = sw; c.sh = sh;
         c.dw = dw; c.dh = dh;
         c.flip_mode = flip;
+        c.exclude_interp = (exclude_depth > 0);
+        c.interp_group = active_group;
+        c.interp_anchor = active_anchor;
         building_cmds.push_back(std::move(c));
         add_coverage(dx, dy, dw, dh);
     }
@@ -7258,6 +7327,9 @@ struct FrameInterpolator {
         DrawCmd c{};
         c.kind = CmdKind::Text;
         c.dx = px; c.dy = py; c.color = col; c.text = txt;
+        c.exclude_interp = (exclude_depth > 0);
+        c.interp_group = active_group;
+        c.interp_anchor = active_anchor;
         building_cmds.push_back(std::move(c));
     }
 
@@ -7266,6 +7338,7 @@ struct FrameInterpolator {
         DrawCmd c{};
         c.kind = CmdKind::OP_FB_FILL_RECT_ALPHA;
         c.dx = rx; c.dy = ry; c.dw = rw; c.dh = rh; c.color = argb;
+        c.exclude_interp = (exclude_depth > 0);
         building_cmds.push_back(std::move(c));
     }
 
@@ -7274,6 +7347,7 @@ struct FrameInterpolator {
         DrawCmd c{};
         c.kind = CmdKind::OP_FB_DRAW_BORDER;
         c.dx = rx; c.dy = ry; c.dw = rw; c.dh = rh; c.color = argb;
+        c.exclude_interp = (exclude_depth > 0);
         building_cmds.push_back(std::move(c));
     }
 
@@ -7282,69 +7356,52 @@ struct FrameInterpolator {
         DrawCmd c{};
         c.kind = CmdKind::OP_FB_TEXT;
         c.dx = px; c.dy = baseline_y; c.color = col; c.shadow = shadow; c.text = txt;
+        c.exclude_interp = (exclude_depth > 0);
         building_cmds.push_back(std::move(c));
     }
 
-    void on_screen_unlock(const uint32_t* final_fb, const uint32_t* final_pix_text,
-                          const uint32_t* final_hd_text, const uint8_t* final_hd_dirty_rows,
-                          bool final_hd_any_dirty, int s, bool enable_interp) {
-        capturing = false;
-        prev_cmds = std::move(curr_cmds);
-        curr_cmds = std::move(building_cmds);
-        building_cmds.clear();
-        int cov = building_coverage;
-        building_coverage = 0;
-
-        tick_unlock_tp = std::chrono::steady_clock::now();
-        can_interpolate = false;
-        any_motion = false;
-        // Decouple 60 Hz display cadence from motion interpolation so partial redraws
-        // (e.g. battle rewards popup) and scene transitions/flashes still re-present
-        // the uploaded frame at 60 FPS instead of dropping back to 16 FPS.
-        subframes_presented = enable_interp ? 1 : 4;
-
-        if (!enable_interp || prev_cmds.empty() || curr_cmds.empty()) {
-            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
-            return;
+    static bool same_primitive(const DrawCmd& c, const DrawCmd& p) {
+        if (c.kind != p.kind) return false;
+        if (c.kind == CmdKind::Image) {
+            return c.img_ref == p.img_ref && c.img_gen == p.img_gen &&
+                   c.sx == p.sx && c.sy == p.sy && c.sw == p.sw && c.sh == p.sh &&
+                   c.dw == p.dw && c.dh == p.dh && c.flip_mode == p.flip_mode;
         }
-        // Only interpolate full-viewport scenes (Overworld, Battle, Menus, Title) so tiny
-        // incremental wipe patches never leave trails on uncleared backgrounds
-        if (cov < 240 * 160) {
-            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
-            return;
+        if (c.kind == CmdKind::FillRect || c.kind == CmdKind::DrawRect ||
+            c.kind == CmdKind::OP_FB_FILL_RECT_ALPHA || c.kind == CmdKind::OP_FB_DRAW_BORDER) {
+            return c.dw == p.dw && c.dh == p.dh && c.color == p.color;
         }
-        int n_prev = static_cast<int>(prev_cmds.size());
-        int n_curr = static_cast<int>(curr_cmds.size());
-        if (std::abs(n_curr - n_prev) > std::max(16, (n_curr * 3) / 5)) {
-            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
+        if (c.kind == CmdKind::OP_FB_TEXT) {
+            return c.color == p.color && c.shadow == p.shadow && c.text == p.text;
+        }
+        return c.color == p.color && c.text == p.text;
+    }
+
+    void match_command_lists(const std::vector<DrawCmd>& ref_prev, std::vector<DrawCmd>& target_curr,
+                             bool& out_can_interp, bool& out_any_motion) {
+        out_can_interp = false;
+        out_any_motion = false;
+        int n_prev = static_cast<int>(ref_prev.size());
+        int n_curr = static_cast<int>(target_curr.size());
+        if (n_prev == 0 || n_curr == 0) return;
+
+        int non_excl_prev = 0, non_excl_curr = 0;
+        for (const DrawCmd& p : ref_prev) if (!p.exclude_interp) ++non_excl_prev;
+        for (const DrawCmd& c : target_curr) if (!c.exclude_interp) ++non_excl_curr;
+        if (non_excl_prev == 0 || non_excl_curr == 0) return;
+        if (std::abs(non_excl_curr - non_excl_prev) > std::max(16, (non_excl_curr * 3) / 5)) {
             return;
         }
 
         std::vector<uint8_t> used_prev(static_cast<size_t>(n_prev), 0);
         int matched_count = 0;
 
-        auto same_primitive = [](const DrawCmd& c, const DrawCmd& p) -> bool {
-            if (c.kind != p.kind) return false;
-            if (c.kind == CmdKind::Image) {
-                return c.img_ref == p.img_ref && c.img_gen == p.img_gen &&
-                       c.sx == p.sx && c.sy == p.sy && c.sw == p.sw && c.sh == p.sh &&
-                       c.dw == p.dw && c.dh == p.dh && c.flip_mode == p.flip_mode;
-            }
-            if (c.kind == CmdKind::FillRect || c.kind == CmdKind::DrawRect ||
-                c.kind == CmdKind::OP_FB_FILL_RECT_ALPHA || c.kind == CmdKind::OP_FB_DRAW_BORDER) {
-                return c.dw == p.dw && c.dh == p.dh && c.color == p.color;
-            }
-            if (c.kind == CmdKind::OP_FB_TEXT) {
-                return c.color == p.color && c.shadow == p.shadow && c.text == p.text;
-            }
-            return c.color == p.color && c.text == p.text;
-        };
-
         // Detect static full-screen backdrop scenes (e.g. BattleMain 6x3 grid at 240x240)
         // vs scrolling overworld camera scenes (MapDraw imgMap2 quadrants)
-        const DrawCmd& c0 = curr_cmds[0];
-        const DrawCmd& p0 = prev_cmds[0];
-        bool is_static_backdrop = (c0.kind == CmdKind::Image && p0.kind == CmdKind::Image &&
+        const DrawCmd& c0 = target_curr[0];
+        const DrawCmd& p0 = ref_prev[0];
+        bool is_static_backdrop = (!c0.exclude_interp && !p0.exclude_interp &&
+                                   c0.kind == CmdKind::Image && p0.kind == CmdKind::Image &&
                                    c0.img_ref == p0.img_ref && c0.img_gen == p0.img_gen &&
                                    c0.dx == 0 && c0.dy == 0 && p0.dx == 0 && p0.dy == 0 &&
                                    c0.dw >= 240 && c0.dh >= 240);
@@ -7352,12 +7409,16 @@ struct FrameInterpolator {
         // Pass 0: Lock stationary primitives first (dx == prev_dx && dy == prev_dy) so newly
         // spawned battle warp silhouettes (Attack 59) or shots never steal stationary slots
         for (int i = 0; i < n_curr; ++i) {
-            DrawCmd& c = curr_cmds[i];
+            DrawCmd& c = target_curr[i];
+            if (c.exclude_interp) continue;
             int best_j = -1;
             int best_dist = 999999;
             for (int j = 0; j < n_prev; ++j) {
                 if (used_prev[j]) continue;
-                const DrawCmd& p = prev_cmds[j];
+                const DrawCmd& p = ref_prev[j];
+                if (p.exclude_interp) continue;
+                if (c.interp_group != p.interp_group) continue;
+                if (c.interp_group != 0 && c.interp_anchor != p.interp_anchor) continue;
                 if (c.dx != p.dx || c.dy != p.dy || !same_primitive(c, p)) continue;
                 int idx_dist = std::abs(i - j);
                 if (idx_dist < best_dist) {
@@ -7379,8 +7440,8 @@ struct FrameInterpolator {
         // Kept strictly below 6x3 battle grid panel spacing (BT_SIZE_X = 40 px, BT_SIZE_Y = 24 px)
         // so player & enemy panel warps snap cleanly instead of drifting across panel borders.
         for (int i = 0; i < n_curr; ++i) {
-            DrawCmd& c = curr_cmds[i];
-            if (c.has_match ||
+            DrawCmd& c = target_curr[i];
+            if (c.exclude_interp || c.has_match ||
                 c.kind == CmdKind::OP_FB_FILL_RECT_ALPHA ||
                 c.kind == CmdKind::OP_FB_DRAW_BORDER ||
                 c.kind == CmdKind::OP_FB_TEXT) {
@@ -7390,7 +7451,10 @@ struct FrameInterpolator {
             int best_score = 999999;
             for (int j = 0; j < n_prev; ++j) {
                 if (used_prev[j]) continue;
-                const DrawCmd& p = prev_cmds[j];
+                const DrawCmd& p = ref_prev[j];
+                if (p.exclude_interp) continue;
+                if (c.interp_group != p.interp_group) continue;
+                if (c.interp_group != 0 && c.interp_anchor != p.interp_anchor) continue;
                 if (!same_primitive(c, p)) continue;
                 int adx = std::abs(c.dx - p.dx);
                 int ady = std::abs(c.dy - p.dy);
@@ -7403,8 +7467,8 @@ struct FrameInterpolator {
             }
             if (best_j >= 0) {
                 used_prev[best_j] = 1;
-                c.prev_dx = prev_cmds[best_j].dx;
-                c.prev_dy = prev_cmds[best_j].dy;
+                c.prev_dx = ref_prev[best_j].dx;
+                c.prev_dy = ref_prev[best_j].dy;
                 c.has_match = true;
                 matched_count++;
             }
@@ -7415,13 +7479,14 @@ struct FrameInterpolator {
         // head/leg pieces or smear discrete attack/warp cel transitions.
         if (!is_static_backdrop) {
             for (int i = 0; i < n_curr; ++i) {
-                DrawCmd& c = curr_cmds[i];
-                if (c.has_match || c.kind != CmdKind::Image || c.dw > 64 || c.dh > 64) continue;
+                DrawCmd& c = target_curr[i];
+                if (c.exclude_interp || c.has_match || c.kind != CmdKind::Image || c.dw > 64 || c.dh > 64) continue;
                 int best_j = -1;
                 int best_score = 999999;
                 for (int j = 0; j < n_prev; ++j) {
                     if (used_prev[j]) continue;
-                    const DrawCmd& p = prev_cmds[j];
+                    const DrawCmd& p = ref_prev[j];
+                    if (p.exclude_interp) continue;
                     if (p.kind != CmdKind::Image || c.img_ref != p.img_ref || c.img_gen != p.img_gen ||
                         c.sw != p.sw || c.sh != p.sh || c.dw != p.dw || c.dh != p.dh) {
                         continue;
@@ -7437,48 +7502,264 @@ struct FrameInterpolator {
                 }
                 if (best_j >= 0) {
                     used_prev[best_j] = 1;
-                    c.prev_dx = prev_cmds[best_j].dx;
-                    c.prev_dy = prev_cmds[best_j].dy;
+                    c.prev_dx = ref_prev[best_j].dx;
+                    c.prev_dy = ref_prev[best_j].dy;
                     c.has_match = true;
                     matched_count++;
                 }
             }
         }
 
-        // Composite sprite rigidity guard on static-backdrop (battle) scenes:
-        // If one sub-tile of a multi-part character swapped cel/warped (!has_match) or moved by a
-        // different delta, snap reused sub-tiles (e.g. helmet/feet) together so poses stay crisp.
-        if (is_static_backdrop) {
-            for (int i = 0; i < n_curr; ++i) {
-                DrawCmd& c = curr_cmds[i];
-                if (!c.has_match || c.kind != CmdKind::Image || c.dw > 64 || c.dh > 64) continue;
-                int vx = c.dx - c.prev_dx;
-                int vy = c.dy - c.prev_dy;
-                if (vx == 0 && vy == 0) continue;
-                for (int k : {i - 1, i + 1}) {
-                    if (k < 0 || k >= n_curr) continue;
-                    const DrawCmd& nb = curr_cmds[k];
-                    if (nb.kind != CmdKind::Image || nb.img_ref != c.img_ref || nb.dw > 64 || nb.dh > 64) continue;
-                    if (std::abs(nb.dx - c.dx) <= 32 && std::abs(nb.dy - c.dy) <= 32) {
-                        if (!nb.has_match || (nb.dx - nb.prev_dx) != vx || (nb.dy - nb.prev_dy) != vy) {
+        // Unified rigid-entity group synchronization (e.g. Ene[0..2] body + HP digits):
+        // Guarantees every digit of an enemy's HP moves together as one rigid block AND stays
+        // locked with the enemy body even when leg cels swap or HP digits change mid-motion.
+        {
+            std::vector<uint16_t> groups;
+            for (const DrawCmd& c : target_curr) {
+                if (!c.exclude_interp && c.interp_group != 0 &&
+                    std::find(groups.begin(), groups.end(), c.interp_group) == groups.end()) {
+                    groups.push_back(c.interp_group);
+                }
+            }
+            for (uint16_t g : groups) {
+                int anchor_total = 0;
+                int anchor_matched = 0;
+                bool anchor_conflict = false;
+                int avx = 0, avy = 0;
+                bool body_has_match = false;
+                bool body_conflict = false;
+                int bvx = 0, bvy = 0;
+
+                for (const DrawCmd& c : target_curr) {
+                    if (c.exclude_interp || c.interp_group != g) continue;
+                    if (c.interp_anchor) ++anchor_total;
+                    if (!c.has_match) continue;
+                    int vx = c.dx - c.prev_dx;
+                    int vy = c.dy - c.prev_dy;
+                    if (c.interp_anchor) {
+                        if (anchor_matched == 0) {
+                            avx = vx; avy = vy;
+                        } else if (vx != avx || vy != avy) {
+                            anchor_conflict = true;
+                        }
+                        ++anchor_matched;
+                    } else {
+                        if (!body_has_match) {
+                            body_has_match = true;
+                            bvx = vx; bvy = vy;
+                        } else if (vx != bvx || vy != bvy) {
+                            body_conflict = true;
+                        }
+                    }
+                }
+
+                // Only treat anchor (HP digits) displacement as authoritative when EVERY digit
+                // matched with unanimous velocity (rules out digit transpositions like 40 -> 34
+                // where '4' shifts +8px on a stationary enemy).
+                const bool anchor_full_unanimous =
+                    (anchor_total > 0 && anchor_matched == anchor_total && !anchor_conflict);
+                const bool body_explicit_stationary =
+                    (body_has_match && !body_conflict && bvx == 0 && bvy == 0);
+
+                if (anchor_full_unanimous && !(body_explicit_stationary && (avx != 0 || avy != 0))) {
+                    // Authoritative enemy world displacement from intact HP digits:
+                    // Always lock ALL HP digits to (avx, avy); if moving smoothly (!= 0),
+                    // propagate to the entire enemy body too so cel swaps glide seamlessly with HP.
+                    for (DrawCmd& c : target_curr) {
+                        if (c.exclude_interp || c.interp_group != g) continue;
+                        if (c.interp_anchor || avx != 0 || avy != 0) {
+                            if (!c.has_match) matched_count++;
+                            c.prev_dx = c.dx - avx;
+                            c.prev_dy = c.dy - avy;
+                            c.has_match = true;
+                        }
+                    }
+                } else if (body_has_match && !body_conflict && (bvx != 0 || bvy != 0)) {
+                    // HP digits changed (e.g. 40 -> 34 or 40 -> 39) while enemy body glided smoothly
+                    for (DrawCmd& c : target_curr) {
+                        if (c.exclude_interp || c.interp_group != g) continue;
+                        if (!c.has_match) matched_count++;
+                        c.prev_dx = c.dx - bvx;
+                        c.prev_dy = c.dy - bvy;
+                        c.has_match = true;
+                    }
+                } else {
+                    // Stationary enemy with HP change (40 -> 34), discrete panel warp, or conflict:
+                    // snap ALL anchor digits to (0, 0) together and preserve stationary body.
+                    for (DrawCmd& c : target_curr) {
+                        if (c.exclude_interp || c.interp_group != g) continue;
+                        if (c.interp_anchor) {
                             c.prev_dx = c.dx;
                             c.prev_dy = c.dy;
-                            break;
                         }
                     }
                 }
             }
         }
 
-        for (const DrawCmd& c : curr_cmds) {
-            if (c.has_match && (c.prev_dx != c.dx || c.prev_dy != c.dy)) {
-                any_motion = true;
+        // Composite sprite rigidity guard for ungrouped (interp_group == 0) battle sprites:
+        // Uses a clean fixpoint snap pass (no single-pass in-place tearing) so sibling sub-tiles
+        // either all move together or all snap cleanly.
+        if (is_static_backdrop) {
+            std::vector<uint8_t> snapped(static_cast<size_t>(n_curr), 0);
+            for (int iter = 0; iter < 4; ++iter) {
+                bool changed = false;
+                std::vector<uint8_t> next_snap = snapped;
+                for (int i = 0; i < n_curr; ++i) {
+                    if (snapped[i]) continue;
+                    const DrawCmd& c = target_curr[i];
+                    if (c.exclude_interp || c.interp_group != 0 || !c.has_match ||
+                        c.kind != CmdKind::Image || c.dw > 64 || c.dh > 64) continue;
+                    int vx = c.dx - c.prev_dx;
+                    int vy = c.dy - c.prev_dy;
+                    if (vx == 0 && vy == 0) continue;
+                    for (int k : {i - 1, i + 1}) {
+                        if (k < 0 || k >= n_curr) continue;
+                        const DrawCmd& nb = target_curr[k];
+                        if (nb.exclude_interp || nb.interp_group != 0 ||
+                            nb.kind != CmdKind::Image || nb.img_ref != c.img_ref ||
+                            nb.dw > 64 || nb.dh > 64) continue;
+                        if (std::abs(nb.dx - c.dx) <= 32 && std::abs(nb.dy - c.dy) <= 32) {
+                            int nbx = (nb.has_match && !snapped[k]) ? (nb.dx - nb.prev_dx) : 0;
+                            int nby = (nb.has_match && !snapped[k]) ? (nb.dy - nb.prev_dy) : 0;
+                            if (!nb.has_match || snapped[k] || nbx != vx || nby != vy) {
+                                next_snap[i] = 1;
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                snapped = std::move(next_snap);
+                if (!changed) break;
+            }
+            for (int i = 0; i < n_curr; ++i) {
+                if (snapped[i]) {
+                    target_curr[i].prev_dx = target_curr[i].dx;
+                    target_curr[i].prev_dy = target_curr[i].dy;
+                }
+            }
+        }
+
+        for (const DrawCmd& c : target_curr) {
+            if (!c.exclude_interp && c.has_match && (c.prev_dx != c.dx || c.prev_dy != c.dy)) {
+                out_any_motion = true;
                 break;
             }
         }
 
-        if (matched_count * 5 >= n_curr * 2) {
-            can_interpolate = true;
+        if (matched_count * 5 >= non_excl_curr * 2) {
+            out_can_interp = true;
+        }
+    }
+
+    void on_screen_unlock(const uint32_t* final_fb, const uint32_t* final_pix_text,
+                          const uint32_t* final_hd_text, const uint8_t* final_hd_dirty_rows,
+                          bool final_hd_any_dirty, int s, bool enable_interp) {
+        capturing = false;
+        exclude_depth = 0;
+        active_group = 0;
+        active_anchor = false;
+        int cov = building_coverage;
+        building_coverage = 0;
+
+        tick_unlock_tp = std::chrono::steady_clock::now();
+        can_interpolate = false;
+        any_motion = false;
+
+        if (subtick_active) {
+            // Mode B (60 Hz sub-tick): each sub-tick renders 1 real 60 Hz frame,
+            // so never pump duplicate sub-frames inside Thread.yield().
+            subframes_presented = 4;
+            curr_cmds = std::move(building_cmds);
+            building_cmds.clear();
+
+            if (subtick_phase == 0) {
+                // World logic-tick boundary: rotate world snapshots and match ONLY !exclude_interp primitives.
+                world_prev_cmds = std::move(world_curr_cmds);
+                world_curr_cmds.clear();
+                world_can_interpolate = false;
+                world_any_motion = false;
+                if (enable_interp && cov >= 240 * 160 && !world_prev_cmds.empty() && !curr_cmds.empty()) {
+                    match_command_lists(world_prev_cmds, curr_cmds, world_can_interpolate, world_any_motion);
+                }
+                world_curr_cmds = curr_cmds;
+                can_interpolate = world_can_interpolate;
+                any_motion = world_any_motion;
+                if (!can_interpolate || !any_motion) {
+                    copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
+                }
+            } else {
+                // Player-only sub-ticks (phase 1, 2, 3): preserve world_prev/world_curr intact.
+                // Excluded (player/HUD) and newly spawned primitives stay uninterpolated (0 latency);
+                // unchanged world sprites inherit their (prev_dx, prev_dy) delta from world_curr_cmds.
+                if (subtick_phase < 3 && enable_interp && world_can_interpolate && world_any_motion &&
+                    !world_curr_cmds.empty() && !curr_cmds.empty()) {
+                    const int n_world = static_cast<int>(world_curr_cmds.size());
+                    const int n_curr = static_cast<int>(curr_cmds.size());
+                    std::vector<uint8_t> used_world(static_cast<size_t>(n_world), 0);
+                    for (int i = 0; i < n_curr; ++i) {
+                        DrawCmd& c = curr_cmds[i];
+                        if (c.exclude_interp) continue;
+                        int best_j = -1;
+                        int best_dist = 999999;
+                        for (int j = 0; j < n_world; ++j) {
+                            if (used_world[j]) continue;
+                            const DrawCmd& wc = world_curr_cmds[j];
+                            if (wc.exclude_interp) continue;
+                            if (c.interp_group != wc.interp_group || c.interp_anchor != wc.interp_anchor) continue;
+                            if (c.dx != wc.dx || c.dy != wc.dy || !same_primitive(c, wc)) continue;
+                            int dist = std::abs(i - j);
+                            if (dist < best_dist) {
+                                best_dist = dist;
+                                best_j = j;
+                                if (dist == 0) break;
+                            }
+                        }
+                        if (best_j >= 0) {
+                            used_world[best_j] = 1;
+                            const DrawCmd& wc = world_curr_cmds[best_j];
+                            c.prev_dx = wc.prev_dx;
+                            c.prev_dy = wc.prev_dy;
+                            c.has_match = wc.has_match;
+                            if (c.has_match && (c.prev_dx != c.dx || c.prev_dy != c.dy)) {
+                                any_motion = true;
+                            }
+                        }
+                    }
+                    can_interpolate = any_motion;
+                }
+                if (!can_interpolate || !any_motion) {
+                    copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
+                }
+            }
+            return;
+        }
+
+        // Standard Mode A / 15 FPS path: clear any stale Mode B world snapshots
+        if (!world_curr_cmds.empty() || !world_prev_cmds.empty()) {
+            world_prev_cmds.clear();
+            world_curr_cmds.clear();
+            world_can_interpolate = false;
+            world_any_motion = false;
+        }
+
+        prev_cmds = std::move(curr_cmds);
+        curr_cmds = std::move(building_cmds);
+        building_cmds.clear();
+
+        // Decouple 60 Hz display cadence from motion interpolation so partial redraws
+        // (e.g. battle rewards popup) and scene transitions/flashes still re-present
+        // the uploaded frame at 60 FPS instead of dropping back to 16 FPS.
+        subframes_presented = enable_interp ? 1 : 4;
+
+        if (!enable_interp || prev_cmds.empty() || curr_cmds.empty() || cov < 240 * 160) {
+            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
+            return;
+        }
+        match_command_lists(prev_cmds, curr_cmds, can_interpolate, any_motion);
+        if (!can_interpolate) {
+            copy_lock_base(final_fb, final_pix_text, final_hd_text, final_hd_dirty_rows, final_hd_any_dirty, s);
         }
     }
 
@@ -7598,6 +7879,18 @@ void set_custom_sav_path(const std::string& sav_path) {
 void set_cli_fps_override(int fps) {
     g_ui.has_cli_fps_override = true;
     g_ui.cli_high_fps_mode = (fps >= 30);
+    // Explicit numeric --fps 15 / --fps 60 overrides persisted high_fps_mode=2 (and any earlier --gba-feel)
+    g_ui.has_cli_gba_feel = true;
+    g_ui.cli_gba_feel = false;
+}
+
+void set_cli_gba_feel(bool enabled) {
+    g_ui.has_cli_gba_feel = true;
+    g_ui.cli_gba_feel = enabled;
+    if (enabled) {
+        g_ui.has_cli_fps_override = true;
+        g_ui.cli_high_fps_mode = true;
+    }
 }
 
 void set_cli_show_fps(bool enabled) {
@@ -7857,6 +8150,137 @@ void DojaRuntime::restore_combat_snapshot(const FastCombatSnapshot& in) {
 
 void DojaRuntime::reset_interpolator() {
     g_interp.reset();
+    reset_gba_60hz_pacer();
+}
+
+bool DojaRuntime::gba_feel_active() const {
+    if (pvp_match_active_ || g_pvp.active() || pvp_self_test_) return false;
+    if (gba_feel_force_test_) return true;
+    if (fast_forward_ || g_ui.is_turbo_held()) return false;
+    return g_ui.high_fps_mode && g_ui.gba_feel_mode;
+}
+
+void DojaRuntime::reset_gba_60hz_pacer() {
+    gba_pacer_active_ = false;
+    gba_pacer_next_ns_ = 0;
+}
+
+int32_t DojaRuntime::pace_gba_60hz_interval_ms() {
+    if (fast_forward_ || gba_feel_force_test_ || g_ui.is_turbo_held()) {
+        return 16;
+    }
+    constexpr int64_t kFrameNs = 16'666'667LL; // Exact 60.000 Hz (4 sub-ticks = 15.000 Hz world)
+    auto now_tp = std::chrono::steady_clock::now();
+    int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp.time_since_epoch()).count();
+    if (!gba_pacer_active_ || gba_pacer_next_ns_ == 0 || (now_ns - gba_pacer_next_ns_) > 50'000'000LL) {
+        gba_pacer_active_ = true;
+        gba_pacer_next_ns_ = now_ns + kFrameNs;
+        return 0; // First tick starts immediately, subsequent ticks lock to exact 60.0 Hz
+    }
+    if (now_ns < gba_pacer_next_ns_) {
+        return 1000; // Keep CpCanvas.exe() wait loop yielding until exact 16.667 ms deadline
+    }
+    gba_pacer_next_ns_ += kFrameNs;
+    if (gba_pacer_next_ns_ < now_ns) {
+        gba_pacer_next_ns_ = now_ns + kFrameNs;
+    }
+    return 0;
+}
+
+void DojaRuntime::interp_push_exclude() {
+    ++g_interp.exclude_depth;
+}
+
+void DojaRuntime::interp_pop_exclude() {
+    if (g_interp.exclude_depth > 0) --g_interp.exclude_depth;
+}
+
+void DojaRuntime::interp_set_entity_group(uint16_t group_id, bool is_anchor) {
+    g_interp.active_group = group_id;
+    g_interp.active_anchor = is_anchor;
+}
+
+void DojaRuntime::interp_set_subtick_phase(bool active, int phase) {
+    g_interp.subtick_active = active;
+    g_interp.subtick_phase = std::clamp(phase, 0, 3);
+}
+
+void DojaRuntime::interp_test_set_subtick(bool active, int phase) {
+    g_interp.subtick_active = active;
+    g_interp.subtick_phase = std::clamp(phase, 0, 3);
+}
+
+bool DojaRuntime::interp_test_world_any_motion() const {
+    return g_interp.world_any_motion;
+}
+
+void DojaRuntime::push_buffered_key(int doja_key) {
+    if (!gba_feel_active()) return;
+    if (doja_key < 0 || doja_key >= 31) return;
+    int32_t mask = (1 << doja_key);
+    constexpr int kBufTtl = 7; // ~115 ms at 60 Hz
+    if (doja_key >= 0x10 && doja_key <= 0x13) {
+        buf_dir_key_ = mask;
+        buf_dir_ttl_ = kBufTtl;
+    } else if (doja_key == 0x14) {
+        buf_select_ = true;
+        buf_select_ttl_ = kBufTtl;
+    } else if (doja_key == 0x15 || doja_key == 0x16) {
+        buf_soft_key_ = mask;
+        buf_soft_ttl_ = kBufTtl;
+    } else {
+        buf_other_key_ = mask;
+        buf_other_ttl_ = kBufTtl;
+    }
+}
+
+int32_t DojaRuntime::peek_buffered_dir() const {
+    return (buf_dir_ttl_ > 0) ? buf_dir_key_ : 0;
+}
+
+int32_t DojaRuntime::consume_buffered_dir() {
+    if (buf_dir_ttl_ <= 0) return 0;
+    int32_t k = buf_dir_key_;
+    buf_dir_key_ = 0;
+    buf_dir_ttl_ = 0;
+    return k;
+}
+
+bool DojaRuntime::consume_buffered_select() {
+    if (!buf_select_ || buf_select_ttl_ <= 0) return false;
+    buf_select_ = false;
+    buf_select_ttl_ = 0;
+    return true;
+}
+
+int32_t DojaRuntime::consume_buffered_softkey() {
+    if (buf_soft_ttl_ <= 0) return 0;
+    int32_t k = buf_soft_key_;
+    buf_soft_key_ = 0;
+    buf_soft_ttl_ = 0;
+    return k;
+}
+
+int32_t DojaRuntime::consume_buffered_other() {
+    if (buf_other_ttl_ <= 0) return 0;
+    int32_t k = buf_other_key_;
+    buf_other_key_ = 0;
+    buf_other_ttl_ = 0;
+    return k;
+}
+
+void DojaRuntime::clear_input_buffer() {
+    buf_dir_key_ = 0; buf_dir_ttl_ = 0;
+    buf_select_ = false; buf_select_ttl_ = 0;
+    buf_soft_key_ = 0; buf_soft_ttl_ = 0;
+    buf_other_key_ = 0; buf_other_ttl_ = 0;
+}
+
+void DojaRuntime::tick_input_buffer_ttl() {
+    if (buf_dir_ttl_ > 0 && --buf_dir_ttl_ == 0) buf_dir_key_ = 0;
+    if (buf_select_ttl_ > 0 && --buf_select_ttl_ == 0) buf_select_ = false;
+    if (buf_soft_ttl_ > 0 && --buf_soft_ttl_ == 0) buf_soft_key_ = 0;
+    if (buf_other_ttl_ > 0 && --buf_other_ttl_ == 0) buf_other_key_ = 0;
 }
 
 uint32_t DojaRuntime::interp_test_img_gen(Ref img_ref) const {
@@ -8269,7 +8693,7 @@ bool DojaRuntime::init(const std::string& jar_path, const std::string& sp_path, 
                 }
             }
             g_audio.init_sdl_audio();
-            std::string fps_tag = g_ui.high_fps_mode ? "60FPS" : "15FPS";
+            std::string fps_tag = !g_ui.high_fps_mode ? "15FPS" : (g_ui.gba_feel_mode ? "60Hz GBA" : "60FPS");
             if (g_ui.touch.enabled()) {
                 g_ui.show_toast(
                     g_ui.online_mode
@@ -9086,8 +9510,11 @@ void DojaRuntime::poll_events() {
         if (ab.doja_key >= 0) {
             if (now_down) {
                 keypad_state_ |= (1 << ab.doja_key);
-                if (current_canvas_ref_ > 0 && !pvp_match_active_) {
-                    dispatch_process_event(current_canvas_ref_, 0, ab.doja_key);
+                if (!pvp_match_active_) {
+                    push_buffered_key(ab.doja_key);
+                    if (current_canvas_ref_ > 0) {
+                        dispatch_process_event(current_canvas_ref_, 0, ab.doja_key);
+                    }
                 }
             } else {
                 keypad_state_ &= ~(1 << ab.doja_key);
@@ -9105,8 +9532,11 @@ void DojaRuntime::poll_events() {
         if (pressed == was_down) return;
         if (pressed) {
             keypad_state_ |= mask;
-            if (current_canvas_ref_ > 0 && !pvp_match_active_) {
-                dispatch_process_event(current_canvas_ref_, 0, doja_key);
+            if (!pvp_match_active_) {
+                push_buffered_key(doja_key);
+                if (current_canvas_ref_ > 0) {
+                    dispatch_process_event(current_canvas_ref_, 0, doja_key);
+                }
             }
         } else {
             keypad_state_ &= ~mask;
@@ -9258,12 +9688,8 @@ void DojaRuntime::poll_events() {
                     continue;
                 }
                 if (sym == SDLK_F3) {
-                    g_ui.high_fps_mode = !g_ui.high_fps_mode;
+                    g_ui.toggle_fps_mode(1);
                     g_interp.reset();
-                    g_ui.save_config();
-                    g_ui.show_toast(g_ui.high_fps_mode
-                        ? g_ui.tr("帧率模式: 60 FPS (丝滑插值)", "FPS: 60 FPS (補間あり)", "FPS: 60 FPS (Smooth)")
-                        : g_ui.tr("帧率模式: 15 FPS (原版帧率)", "FPS: 15 FPS (オリジナル)", "FPS: 15 FPS (Original)"));
                     continue;
                 }
                 if (sym == SDLK_F4) {
@@ -9445,6 +9871,7 @@ void DojaRuntime::present_screen() {
             if (kv.doja_key < 0 || kv.doja_key >= 31 || g_ui.overlay_open) continue;
             if (kv.start_frame == frame_count_) {
                 keypad_state_ |= (1 << kv.doja_key);
+                push_buffered_key(kv.doja_key);
                 if (current_canvas_ref_ > 0) {
                     dispatch_process_event(current_canvas_ref_, 0, kv.doja_key);
                 }
@@ -9487,8 +9914,11 @@ void DojaRuntime::present_screen() {
             const uint32_t* present_hd_text = fb_hd_text_.data();
             const uint8_t* present_hd_dirty_rows = fb_hd_dirty_rows_;
             bool present_hd_any_dirty = fb_hd_any_dirty_;
-            if (interp_active && g_interp.can_interpolate && g_interp.any_motion) {
-                g_interp.rasterize_subframe(*this, 0.25f);
+            const float present_alpha = g_interp.subtick_active
+                ? (static_cast<float>(g_interp.subtick_phase + 1) * 0.25f)
+                : 0.25f;
+            if (interp_active && g_interp.can_interpolate && g_interp.any_motion && present_alpha < 0.999f) {
+                g_interp.rasterize_subframe(*this, present_alpha);
                 present_fb = g_interp.interp_fb;
                 present_pix_text = g_interp.interp_pix_text;
                 present_hd_text = g_interp.interp_hd_text.data();
@@ -9845,6 +10275,23 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
                     );
                     return Slot(0);
                 }
+            }
+            if (gba_pacer_active_ && gba_pacer_next_ns_ > 0) {
+                auto now_tp = std::chrono::steady_clock::now();
+                int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp.time_since_epoch()).count();
+                int64_t rem_ns = gba_pacer_next_ns_ - now_ns;
+                if (rem_ns > 2'000'000LL) {
+                    // Sleep slightly short of deadline so OS wake jitter never overshoots 16.667 ms
+                    int64_t sleep_us = std::min<int64_t>((rem_ns - 1'200'000LL) / 1000LL, 4000LL);
+                    if (sleep_us > 0) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                    }
+                } else if (rem_ns > 200'000LL) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                } else {
+                    std::this_thread::yield();
+                }
+                return Slot(0);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return Slot(0);
@@ -10260,7 +10707,7 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
                 return Slot(keypad_override_mask_);
             }
             poll_events();
-            return Slot(keypad_state_);
+            return Slot(keypad_state_ & ~keypad_mask_out_);
         }
         if (m == "setSoftLabel") {
             if (suppress_av_) return Slot(0);
