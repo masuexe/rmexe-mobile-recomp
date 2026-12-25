@@ -4,6 +4,8 @@ assets/**/*.sp
 assets/**/*.jam
 assets/**/*.rpz
 assets/**/*.sav
+assets/**/*.autosave
+assets/**/*.autosave.tmp
 assets/**/*.zip
 assets/fonts/
 assets/soundfonts/
@@ -12,6 +14,8 @@ assets/translations/
 *.sp
 *.jam
 *.sav
+*.autosave
+*.autosave.tmp
 *.zip
 
 # Build and analysis outputs
