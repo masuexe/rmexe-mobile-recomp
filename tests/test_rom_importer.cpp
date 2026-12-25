@@ -117,11 +117,19 @@ std::vector<uint8_t> build_zip(const std::vector<ZipInputEntry>& entries) {
     return out;
 }
 
-std::vector<uint8_t> make_fake_jar(bool is_lon, bool is_en, bool deflate) {
+std::vector<uint8_t> make_fake_jar(bool is_lon, bool is_en, bool deflate, bool trez_upgrade = false) {
     std::vector<ZipInputEntry> es;
     es.push_back({"app/AppMain.class", {0xCA, 0xFE, 0xBA, 0xBE}, deflate});
+    std::vector<uint8_t> cp_cls = {0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00};
+    if (is_en || trez_upgrade) {
+        const char marker[] = "bas_max_flg";
+        cp_cls.insert(cp_cls.end(), marker, marker + (sizeof(marker) - 1));
+    }
+    es.push_back({"app/CpCanvas.class", cp_cls, deflate});
     if (!is_lon) {
         es.push_back({"app/Mail.class", {0xCA, 0xFE, 0xBA, 0xBE}, deflate});
+    } else if (is_en || trez_upgrade) {
+        es.push_back({"data/new/haikei.dat", {0x01, 0x02, 0x03, 0x04}, deflate});
     }
     if (is_en) {
         std::string txt = "New Game Continue Network Battle MegaMan";
@@ -244,8 +252,38 @@ void run_tests() {
         RMEXE_CHECK(r.summary == "NO VALID PON/LON .JAR/.SP/.ZIP FOUND");
     }
 
+    // Test 5: TREZ JP v1.1 upgrade JAR detection + still routes to PoN_JP / LoN_JP slots
+    {
+        fs::path dest = tmp / "case5_jp_v11";
+        auto pon_jp_vanilla = make_fake_jar(false, false, true, false);
+        auto lon_jp_vanilla = make_fake_jar(true,  false, true, false);
+        auto pon_jp_v11     = make_fake_jar(false, false, true, true);
+        auto lon_jp_v11     = make_fake_jar(true,  false, true, true);
+
+        RMEXE_CHECK(!ri::jar_bytes_have_trez_upgrade_patch(pon_jp_vanilla));
+        RMEXE_CHECK(!ri::jar_bytes_have_trez_upgrade_patch(lon_jp_vanilla));
+        RMEXE_CHECK(ri::jar_bytes_have_trez_upgrade_patch(pon_jp_v11));
+        RMEXE_CHECK(ri::jar_bytes_have_trez_upgrade_patch(lon_jp_v11));
+
+        fs::path p_jar = tmp / "pon_jp_v11.jar";
+        fs::path l_jar = tmp / "lon_jp_v11.jar";
+        write_file(p_jar, pon_jp_v11);
+        write_file(l_jar, lon_jp_v11);
+        RMEXE_CHECK(ri::jar_has_trez_upgrade_patch(p_jar));
+        RMEXE_CHECK(ri::jar_has_trez_upgrade_patch(l_jar));
+
+        ri::ImportResult r = ri::import_rom_paths({p_jar.string(), l_jar.string()}, dest.string(), ri::RomSlot::Auto);
+        RMEXE_CHECK(r.imported_jars == 2);
+        RMEXE_CHECK(r.slot_jar_imported[static_cast<int>(ri::RomSlot::PoN_JP)]);
+        RMEXE_CHECK(r.slot_jar_imported[static_cast<int>(ri::RomSlot::LoN_JP)]);
+        RMEXE_CHECK(!r.slot_jar_imported[static_cast<int>(ri::RomSlot::PoN_EN)]);
+        RMEXE_CHECK(!r.slot_jar_imported[static_cast<int>(ri::RomSlot::LoN_EN)]);
+        RMEXE_CHECK(ri::jar_has_trez_upgrade_patch(dest / ri::slot_meta(ri::RomSlot::PoN_JP).jar_rel));
+        RMEXE_CHECK(ri::jar_has_trez_upgrade_patch(dest / ri::slot_meta(ri::RomSlot::LoN_JP).jar_rel));
+    }
+
     fs::remove_all(tmp, ec);
-    std::cout << "[PASS] test_rom_importer: all 4 test suites passed.\n";
+    std::cout << "[PASS] test_rom_importer: all 5 test suites passed.\n";
 }
 
 } // namespace

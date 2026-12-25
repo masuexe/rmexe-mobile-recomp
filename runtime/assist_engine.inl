@@ -175,6 +175,14 @@ static inline bool assist_en_native_bas_max_on() {
 #endif
 }
 
+static inline int32_t assist_native_bas_max_dat_index() {
+#ifdef RMEXE_IS_PON_GAME
+    return 70; // PoN (EN & JP v1.1)
+#else
+    return 99; // LoN (EN & JP v1.1)
+#endif
+}
+
 static inline bool assist_is_ranking_tainted_now(const DojaRuntime& rt) {
 #ifdef HAS_SF_app_CpCanvas_rank_flg
     if (assist_pvp_blocked(rt)) return false;
@@ -528,6 +536,8 @@ static void assist_on_frame_tick(DojaRuntime& rt, Ref cp) {
     }
     autosave_tick(rt, cp);
 
+    assist_sync_native_bas_max_from_config(rt);
+
     const auto& cfg = rt.assist_config();
     const bool eff = assist_effective_active(rt);
     const bool en_nat = assist_en_native_bas_max_on();
@@ -640,6 +650,57 @@ static void assist_on_frame_tick(DojaRuntime& rt, Ref cp) {
 #endif
 
     rt.set_assist_hud_status(st);
+}
+
+static void assist_sync_native_bas_max_from_config(DojaRuntime& rt) {
+#ifdef HAS_SF_app_CpCanvas_bas_max_flg
+    if (assist_pvp_blocked(rt)) return;
+    const bool eff = assist_effective_active(rt);
+    const int32_t desired = (eff && rt.assist_config().buster_mult == 100) ? 1 : 0;
+    sf_app_CpCanvas_bas_max_flg = desired;
+    const int32_t dat_idx = assist_native_bas_max_dat_index();
+    if (sf_app_CpCanvas_dat > 0 && static_cast<size_t>(sf_app_CpCanvas_dat) < rt.heap_size() &&
+        rt.get(sf_app_CpCanvas_dat).kind == ObjKind::IntArray &&
+        dat_idx < rt.array_length(sf_app_CpCanvas_dat)) {
+        rt.iaload(sf_app_CpCanvas_dat, dat_idx) = desired;
+    }
+#else
+    (void)rt;
+#endif
+}
+
+static void assist_on_native_bas_max_toggled(DojaRuntime& rt) {
+#ifdef HAS_SF_app_CpCanvas_bas_max_flg
+    if (assist_pvp_blocked(rt)) return;
+    const bool now_on = (sf_app_CpCanvas_bas_max_flg != 0);
+    auto& cfg = rt.mutable_assist_config();
+    bool changed = false;
+    if (now_on) {
+        if (!cfg.master_enabled) {
+            cfg.master_enabled = true;
+            changed = true;
+        }
+        if (cfg.hotkey_mode == 1 && !rt.assist_hold_key_down()) {
+            cfg.hotkey_mode = 0;
+            changed = true;
+        }
+        if (cfg.buster_mult != 100) {
+            cfg.buster_mult = 100;
+            changed = true;
+        }
+    } else {
+        if (cfg.buster_mult == 100) {
+            cfg.buster_mult = 1;
+            changed = true;
+        }
+    }
+    if (changed) {
+        cfg.sanitize();
+        rt.save_assist_config();
+    }
+#else
+    (void)rt;
+#endif
 }
 
 static bool assist_should_bypass_en_bas_max(DojaRuntime& rt) {
@@ -991,6 +1052,73 @@ static void assist_run_self_test(DojaRuntime& rt, Ref cp) {
     fn_app_Attack_Set___IIIII__I(rt, atk0, 0, 2, 1, 0, 0);
     check(rt.field_i32(atk0, kFld_Attack_pow) == base_pow * 250, "EN native bas_max_flg does not double-multiply with buster_mult=250");
     sf_app_CpCanvas_bas_max_flg = 0;
+
+    // 1b. Bidirectional sync between Assist 100x Buster and native Option bas_max_flg
+    {
+        const int32_t bm_idx = assist_native_bas_max_dat_index();
+        const int32_t saved_mode = sf_app_CpCanvas_mode;
+        const int32_t saved_dat_bm = rt.iaload(sf_app_CpCanvas_dat, bm_idx);
+
+        // Forward sync: Assist 100x -> bas_max_flg=1 & dat[70/99]=1 (still 100x damage, never 10000x)
+        cfg.master_enabled = true;
+        cfg.hotkey_mode = 0;
+        cfg.buster_mult = 100;
+        assist_on_frame_tick(rt, cp);
+        check(sf_app_CpCanvas_bas_max_flg == 1 && rt.iaload(sf_app_CpCanvas_dat, bm_idx) == 1,
+              "Assist 100x forward-syncs native bas_max_flg=1");
+        fn_app_Attack_Set___IIIII__I(rt, atk0, 0, 2, 1, 0, 0);
+        check(rt.field_i32(atk0, kFld_Attack_pow) == base_pow * 100,
+              "Synced bas_max_flg=1 + buster_mult=100 still deals exactly 100x damage");
+
+        // Forward sync: Assist changed to non-100 multiplier -> bas_max_flg=0 & dat[70/99]=0
+        cfg.buster_mult = 50;
+        assist_on_frame_tick(rt, cp);
+        check(sf_app_CpCanvas_bas_max_flg == 0 && rt.iaload(sf_app_CpCanvas_dat, bm_idx) == 0,
+              "Assist non-100 multiplier (50x) forward-syncs native bas_max_flg=0");
+        fn_app_Attack_Set___IIIII__I(rt, atk0, 0, 2, 1, 0, 0);
+        check(rt.field_i32(atk0, kFld_Attack_pow) == base_pow * 50,
+              "Assist 50x deals 50x damage after bas_max_flg cleared");
+
+        // Forward sync: Assist disabled -> bas_max_flg=0 even if buster_mult==100
+        cfg.buster_mult = 100;
+        cfg.master_enabled = false;
+        assist_on_frame_tick(rt, cp);
+        check(sf_app_CpCanvas_bas_max_flg == 0 && rt.iaload(sf_app_CpCanvas_dat, bm_idx) == 0,
+              "Assist master_enabled=false forward-syncs native bas_max_flg=0");
+
+        // Reverse sync: In-game Option setBasMax() ON -> Assist master_enabled=true & buster_mult=100
+        sf_app_CpCanvas_mode = 0;
+        fn_app_CpCanvas_setBasMax_____Z(rt);
+        check(sf_app_CpCanvas_bas_max_flg == 1 && cfg.master_enabled && cfg.buster_mult == 100,
+              "In-game Option setBasMax ON reverse-syncs Assist to 100x");
+
+        // Reverse sync: In-game Option setBasMax() OFF -> Assist buster_mult=1
+        sf_app_CpCanvas_mode = 0;
+        fn_app_CpCanvas_setBasMax_____Z(rt);
+        check(sf_app_CpCanvas_bas_max_flg == 0 && cfg.buster_mult == 1,
+              "In-game Option setBasMax OFF reverse-syncs Assist to 1x");
+
+        // loadBasMax() re-applies Assist config instead of letting stale save dat[] clobber it
+        cfg.master_enabled = true;
+        cfg.buster_mult = 100;
+        rt.iaload(sf_app_CpCanvas_dat, bm_idx) = 0;
+        fn_app_CpCanvas_loadBasMax_____V(rt);
+        check(sf_app_CpCanvas_bas_max_flg == 1 && rt.iaload(sf_app_CpCanvas_dat, bm_idx) == 1,
+              "loadBasMax re-syncs bas_max_flg=1 from Assist 100x config");
+
+        cfg.buster_mult = 25;
+        rt.iaload(sf_app_CpCanvas_dat, bm_idx) = 1;
+        fn_app_CpCanvas_loadBasMax_____V(rt);
+        check(sf_app_CpCanvas_bas_max_flg == 0 && rt.iaload(sf_app_CpCanvas_dat, bm_idx) == 0,
+              "loadBasMax re-syncs bas_max_flg=0 when Assist is non-100 (25x)");
+
+        // Restore clean state for subsequent checks
+        cfg.master_enabled = true;
+        cfg.buster_mult = 1;
+        sf_app_CpCanvas_bas_max_flg = 0;
+        rt.iaload(sf_app_CpCanvas_dat, bm_idx) = saved_dat_bm;
+        sf_app_CpCanvas_mode = saved_mode;
+    }
 #endif
     // Enemy attack (owner_side=1) & chip (attack_id=1) must NOT be scaled
     Ref atk1 = rt.iaload(atk_arr, 1);
@@ -1174,6 +1302,17 @@ static void assist_run_self_test(DojaRuntime& rt, Ref cp) {
     check(assist_filter_ene_get(rt, 1, 100) == 100, "PvP isolates Ene.Get zenny");
     check(assist_scale_zenny_getitem(rt, 1, 0, 100) == 100, "PvP isolates GetItem zenny");
     check(assist_move_check_intercept(rt, cp, 1, 0) == -1, "PvP isolates MoveChack");
+#ifdef HAS_SF_app_CpCanvas_bas_max_flg
+    sf_app_CpCanvas_bas_max_flg = 0;
+    cfg.buster_mult = 100;
+    assist_sync_native_bas_max_from_config(rt);
+    check(sf_app_CpCanvas_bas_max_flg == 0, "PvP isolates native bas_max_flg forward sync");
+    sf_app_CpCanvas_bas_max_flg = 1;
+    cfg.buster_mult = 50;
+    assist_on_native_bas_max_toggled(rt);
+    check(cfg.buster_mult == 50, "PvP isolates native bas_max_flg reverse sync");
+    sf_app_CpCanvas_bas_max_flg = 0;
+#endif
     fn_app_Attack_Set___IIIII__I(rt, atk0, 0, 2, 1, 0, 0);
     check(rt.field_i32(atk0, kFld_Attack_pow) == base_pow, "PvP isolates Buster power");
 

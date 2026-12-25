@@ -181,6 +181,13 @@ add_doja_recomp_target(
 )
 
 add_doja_recomp_target(
+    pon_jp_v11_recomp
+    "assets/PoN_jp_v11/bin/PoN.jar"
+    "assets/PoN_jp_v11/sp/PoN.sp"
+    "Rockman EXE: Phantom of Network (JP v1.1 Recomp)"
+)
+
+add_doja_recomp_target(
     pon_en_recomp
     "assets/PoN/bin/PoN.jar"
     "assets/PoN/sp/PoN.sp"
@@ -192,6 +199,13 @@ add_doja_recomp_target(
     "assets/LoN_jp/bin/LoN.jar"
     "assets/LoN_jp/sp/LoN.sp"
     "Rockman EXE: Legend of Network (JP Recomp)"
+)
+
+add_doja_recomp_target(
+    lon_jp_v11_recomp
+    "assets/LoN_jp_v11/bin/LoN.jar"
+    "assets/LoN_jp_v11/sp/LoN.sp"
+    "Rockman EXE: Legend of Network (JP v1.1 Recomp)"
 )
 
 add_doja_recomp_target(
@@ -232,8 +246,10 @@ if(RMEXE_BUILD_COLLECTION)
     endmacro()
 
     add_collection_game_unit(game_pon_jp RMEXE_HAVE_PON_JP "assets/PoN_jp/bin/PoN.jar")
+    add_collection_game_unit(game_pon_jp_v11 RMEXE_HAVE_PON_JP_V11 "assets/PoN_jp_v11/bin/PoN.jar")
     add_collection_game_unit(game_pon_en RMEXE_HAVE_PON_EN "assets/PoN/bin/PoN.jar")
     add_collection_game_unit(game_lon_jp RMEXE_HAVE_LON_JP "assets/LoN_jp/bin/LoN.jar")
+    add_collection_game_unit(game_lon_jp_v11 RMEXE_HAVE_LON_JP_V11 "assets/LoN_jp_v11/bin/LoN.jar")
     add_collection_game_unit(game_lon_en RMEXE_HAVE_LON_EN "assets/LoN/bin/LoN.jar")
 
     if(COLLECTION_GEN_SRCS)

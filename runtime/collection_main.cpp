@@ -38,11 +38,17 @@ namespace rmexe {
 #ifdef RMEXE_HAVE_PON_JP
 namespace game_pon_jp { const GameModule& get_game_module(); }
 #endif
+#ifdef RMEXE_HAVE_PON_JP_V11
+namespace game_pon_jp_v11 { const GameModule& get_game_module(); }
+#endif
 #ifdef RMEXE_HAVE_PON_EN
 namespace game_pon_en { const GameModule& get_game_module(); }
 #endif
 #ifdef RMEXE_HAVE_LON_JP
 namespace game_lon_jp { const GameModule& get_game_module(); }
+#endif
+#ifdef RMEXE_HAVE_LON_JP_V11
+namespace game_lon_jp_v11 { const GameModule& get_game_module(); }
 #endif
 #ifdef RMEXE_HAVE_LON_EN
 namespace game_lon_en { const GameModule& get_game_module(); }
@@ -52,12 +58,30 @@ namespace {
 
 struct RomVariant {
     bool compiled = false;
+    bool is_en = false;
     bool jar_ready = false;
     bool sp_ready = false;
     bool assets_ready = false;
+    bool jar_is_v11 = false;
     const char* jar_rel = "";
     const char* sp_rel = "";
+    const char* alt_jar_rel = "";
+    const char* alt_sp_rel = "";
+    std::string resolved_jar_path;
+    std::string resolved_sp_path;
     const GameModule* mod = nullptr;
+    const GameModule* v11_mod = nullptr;
+
+    const GameModule* module_for(bool want_v11) const {
+        if (is_en) return mod;
+        if (v11_mod && v11_mod->has_trez_upgrade_patch == want_v11) return v11_mod;
+        if (mod && mod->has_trez_upgrade_patch == want_v11) return mod;
+        return nullptr;
+    }
+
+    const GameModule* active_mod() const {
+        return module_for(jar_is_v11);
+    }
 };
 
 struct CollectionTitle {
@@ -113,6 +137,14 @@ const char* status_for_lang(const CollectionTitle& t, LauncherLang lang) {
         return is_en ? "EN BUILD NOT INCLUDED" : "JP BUILD NOT INCLUDED";
     }
     if (!v.assets_ready) {
+        if (v.jar_ready && v.sp_ready && !is_en) {
+            if (v.jar_is_v11 && !v.module_for(true)) {
+                return "JP V1.1 ROM - NEEDS V1.1 BUILD";
+            }
+            if (!v.jar_is_v11 && !v.module_for(false)) {
+                return "VANILLA JP ROM - NEEDS V1.1 PATCH";
+            }
+        }
 #if defined(__ANDROID__) || defined(__IPHONEOS__)
         if (v.jar_ready && !v.sp_ready) {
             return is_en ? "MISSING EN .SP - TAP TO IMPORT" : "MISSING JP .SP - TAP TO IMPORT";
@@ -133,10 +165,10 @@ const char* status_for_lang(const CollectionTitle& t, LauncherLang lang) {
     }
     if (lang == LauncherLang::Zh) {
         if (!t.zh_pack_ready) return "MISSING ZH PATCH IN ASSETS";
-        return "READY - JP ROM + ZH PATCH";
+        return v.jar_is_v11 ? "READY - JP V1.1 + ZH PATCH" : "READY - JP ROM + ZH PATCH";
     }
     if (lang == LauncherLang::Jp) {
-        return "READY - OFFICIAL JP ROM";
+        return v.jar_is_v11 ? "READY - JP V1.1 UPGRADE ROM" : "READY - OFFICIAL JP ROM";
     }
     return "READY - FAN EN ROM";
 }
@@ -223,21 +255,48 @@ bool is_translation_ready(const std::string& fname, const std::vector<std::strin
 void rescan_collection_titles(std::vector<CollectionTitle>& titles,
                               const std::vector<std::string>& search_dirs) {
     std::error_code ec;
+    auto is_nonempty_file = [&](const std::string& p) {
+        return std::filesystem::is_regular_file(p, ec) && std::filesystem::file_size(p, ec) > 0;
+    };
     auto check_variant_assets = [&](RomVariant& v, const char* tag) {
         if (!v.compiled) {
             v.jar_ready = false;
             v.sp_ready = false;
+            v.jar_is_v11 = false;
             v.assets_ready = false;
+            v.resolved_jar_path.clear();
+            v.resolved_sp_path.clear();
             return;
         }
         std::string jp = resolve_entry_path(v.jar_rel, search_dirs);
         std::string sp = resolve_entry_path(v.sp_rel, search_dirs);
-        v.jar_ready = std::filesystem::is_regular_file(jp, ec) && std::filesystem::file_size(jp, ec) > 0;
-        v.sp_ready = std::filesystem::is_regular_file(sp, ec) && std::filesystem::file_size(sp, ec) > 0;
-        v.assets_ready = v.jar_ready && v.sp_ready;
-        SDL_Log("RMEXE variant=%s ready=%d (jar=%d sp=%d) jar=%s sp=%s",
+        bool j_ok = is_nonempty_file(jp);
+        bool s_ok = is_nonempty_file(sp);
+        if (!j_ok && v.alt_jar_rel && v.alt_jar_rel[0] != '\0') {
+            std::string alt_jp = resolve_entry_path(v.alt_jar_rel, search_dirs);
+            std::string alt_sp = (v.alt_sp_rel && v.alt_sp_rel[0] != '\0')
+                                     ? resolve_entry_path(v.alt_sp_rel, search_dirs)
+                                     : std::string();
+            bool alt_j_ok = is_nonempty_file(alt_jp);
+            bool alt_s_ok = !alt_sp.empty() && is_nonempty_file(alt_sp);
+            if (alt_j_ok) {
+                jp = alt_jp;
+                j_ok = true;
+                if (alt_s_ok || !s_ok) {
+                    sp = alt_sp;
+                    s_ok = alt_s_ok;
+                }
+            }
+        }
+        v.jar_ready = j_ok;
+        v.sp_ready = s_ok;
+        v.resolved_jar_path = jp;
+        v.resolved_sp_path = sp;
+        v.jar_is_v11 = (!v.is_en && v.jar_ready) ? rom_import::jar_has_trez_upgrade_patch(jp) : false;
+        v.assets_ready = v.jar_ready && v.sp_ready && (v.active_mod() != nullptr);
+        SDL_Log("RMEXE variant=%s ready=%d (jar=%d sp=%d v11=%d) jar=%s sp=%s",
                 tag, v.assets_ready ? 1 : 0, v.jar_ready ? 1 : 0, v.sp_ready ? 1 : 0,
-                jp.c_str(), sp.c_str());
+                v.jar_is_v11 ? 1 : 0, jp.c_str(), sp.c_str());
     };
     for (auto& t : titles) {
         std::string id_s = t.id;
@@ -507,6 +566,21 @@ bool run_collection_launcher(std::vector<CollectionTitle>& titles,
         selected_lang = static_cast<LauncherLang>(cur);
     };
 
+    auto try_launch_or_import = [&](int tidx) {
+        if (rom_import::is_platform_picker_busy()) {
+            banner_text = "IMPORT IN PROGRESS - PLEASE WAIT...";
+            banner_tone = BannerTone::Info;
+            return;
+        }
+        selected_title = tidx;
+        if (is_lang_ready(titles[tidx], selected_lang)) {
+            launched = true;
+            running = false;
+        } else {
+            trigger_import(slot_for_selection(titles[tidx], selected_lang), false);
+        }
+    };
+
     const bool has_folder_picker = rom_import::platform_supports_folder_picker();
 
     while (running) {
@@ -597,12 +671,7 @@ bool run_collection_launcher(std::vector<CollectionTitle>& titles,
                 } else if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
                     step_lang(1);
                 } else if (b == SDL_CONTROLLER_BUTTON_A || b == SDL_CONTROLLER_BUTTON_START) {
-                    if (is_lang_ready(titles[selected_title], selected_lang)) {
-                        launched = true;
-                        running = false;
-                    } else {
-                        trigger_import(slot_for_selection(titles[selected_title], selected_lang), false);
-                    }
+                    try_launch_or_import(selected_title);
                 } else if (b == SDL_CONTROLLER_BUTTON_X) {
                     trigger_import(slot_for_selection(titles[selected_title], selected_lang), false);
                 } else if (b == SDL_CONTROLLER_BUTTON_Y) {
@@ -649,12 +718,7 @@ bool run_collection_launcher(std::vector<CollectionTitle>& titles,
                 } else if (k == SDLK_r) {
                     trigger_rescan();
                 } else if (k == SDLK_RETURN || k == SDLK_SPACE || k == SDLK_z) {
-                    if (is_lang_ready(titles[selected_title], selected_lang)) {
-                        launched = true;
-                        running = false;
-                    } else {
-                        trigger_import(slot_for_selection(titles[selected_title], selected_lang), false);
-                    }
+                    try_launch_or_import(selected_title);
                 }
             } else if (ev.type == SDL_FINGERUP ||
                        (ev.type == SDL_MOUSEBUTTONUP &&
@@ -676,13 +740,7 @@ bool run_collection_launcher(std::vector<CollectionTitle>& titles,
                 if (!handled) {
                     for (int i = 0; i < n; ++i) {
                         if (hit(card_rects[i])) {
-                            selected_title = i;
-                            if (is_lang_ready(titles[i], selected_lang)) {
-                                launched = true;
-                                running = false;
-                            } else {
-                                trigger_import(slot_for_selection(titles[i], selected_lang), false);
-                            }
+                            try_launch_or_import(i);
                             handled = true;
                             break;
                         }
@@ -1038,11 +1096,26 @@ int main(int argc, char** argv) {
         pon.en_title = "MEGAMAN BN PON";
         pon.subtitle = "PHANTOM OF NETWORK";
         pon.zh_pack_name = "pon_zh.json";
+#if defined(RMEXE_HAVE_PON_JP) || defined(RMEXE_HAVE_PON_JP_V11)
+        pon.jp.compiled = true;
+        pon.jp.is_en = false;
+        pon.jp.jar_rel = "assets/PoN_jp/bin/PoN.jar";
+        pon.jp.sp_rel = "assets/PoN_jp/sp/PoN.sp";
+        pon.jp.alt_jar_rel = "assets/PoN_jp_v11/bin/PoN.jar";
+        pon.jp.alt_sp_rel = "assets/PoN_jp_v11/sp/PoN.sp";
 #ifdef RMEXE_HAVE_PON_JP
-        pon.jp = {true, false, false, false, "assets/PoN_jp/bin/PoN.jar", "assets/PoN_jp/sp/PoN.sp", &rmexe::game_pon_jp::get_game_module()};
+        pon.jp.mod = &rmexe::game_pon_jp::get_game_module();
+#endif
+#ifdef RMEXE_HAVE_PON_JP_V11
+        pon.jp.v11_mod = &rmexe::game_pon_jp_v11::get_game_module();
+#endif
 #endif
 #ifdef RMEXE_HAVE_PON_EN
-        pon.en = {true, false, false, false, "assets/PoN/bin/PoN.jar", "assets/PoN/sp/PoN.sp", &rmexe::game_pon_en::get_game_module()};
+        pon.en.compiled = true;
+        pon.en.is_en = true;
+        pon.en.jar_rel = "assets/PoN/bin/PoN.jar";
+        pon.en.sp_rel = "assets/PoN/sp/PoN.sp";
+        pon.en.mod = &rmexe::game_pon_en::get_game_module();
 #endif
         if (pon.jp.compiled || pon.en.compiled) titles.push_back(pon);
     }
@@ -1053,11 +1126,26 @@ int main(int argc, char** argv) {
         lon.en_title = "MEGAMAN BN LON";
         lon.subtitle = "LEGEND OF NETWORK";
         lon.zh_pack_name = "lon_zh.json";
+#if defined(RMEXE_HAVE_LON_JP) || defined(RMEXE_HAVE_LON_JP_V11)
+        lon.jp.compiled = true;
+        lon.jp.is_en = false;
+        lon.jp.jar_rel = "assets/LoN_jp/bin/LoN.jar";
+        lon.jp.sp_rel = "assets/LoN_jp/sp/LoN.sp";
+        lon.jp.alt_jar_rel = "assets/LoN_jp_v11/bin/LoN.jar";
+        lon.jp.alt_sp_rel = "assets/LoN_jp_v11/sp/LoN.sp";
 #ifdef RMEXE_HAVE_LON_JP
-        lon.jp = {true, false, false, false, "assets/LoN_jp/bin/LoN.jar", "assets/LoN_jp/sp/LoN.sp", &rmexe::game_lon_jp::get_game_module()};
+        lon.jp.mod = &rmexe::game_lon_jp::get_game_module();
+#endif
+#ifdef RMEXE_HAVE_LON_JP_V11
+        lon.jp.v11_mod = &rmexe::game_lon_jp_v11::get_game_module();
+#endif
 #endif
 #ifdef RMEXE_HAVE_LON_EN
-        lon.en = {true, false, false, false, "assets/LoN/bin/LoN.jar", "assets/LoN/sp/LoN.sp", &rmexe::game_lon_en::get_game_module()};
+        lon.en.compiled = true;
+        lon.en.is_en = true;
+        lon.en.jar_rel = "assets/LoN/bin/LoN.jar";
+        lon.en.sp_rel = "assets/LoN/sp/LoN.sp";
+        lon.en.mod = &rmexe::game_lon_en::get_game_module();
 #endif
         if (lon.jp.compiled || lon.en.compiled) titles.push_back(lon);
     }
@@ -1173,10 +1261,17 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        // Re-verify ROM variant on disk right before launching (guards against async/external swaps).
+        rescan_fn();
         const auto& chosen_title = titles[pick_title];
         const auto& chosen_var = rmexe::variant_for_lang(chosen_title, pick_lang);
-        if (!chosen_var.compiled || !chosen_var.mod) {
-            SDL_Log("RMEXE selected variant not compiled (title=%s, lang=%d)", chosen_title.id, static_cast<int>(pick_lang));
+        const rmexe::GameModule* active_mod = chosen_var.active_mod();
+        if (!chosen_var.compiled || !active_mod) {
+            SDL_Log("RMEXE selected variant not compiled or ROM/module mismatch (title=%s, lang=%d, v11=%d)",
+                    chosen_title.id, static_cast<int>(pick_lang), chosen_var.jar_is_v11 ? 1 : 0);
+            if (!headless && req_game.empty()) {
+                continue;
+            }
             return 1;
         }
 
@@ -1191,8 +1286,12 @@ int main(int argc, char** argv) {
             rmexe::clear_cli_lang_mode();
         }
 
-        std::string jar_path = rmexe::resolve_entry_path(chosen_var.jar_rel, search_dirs);
-        std::string sp_path = rmexe::resolve_entry_path(chosen_var.sp_rel, search_dirs);
+        std::string jar_path = !chosen_var.resolved_jar_path.empty()
+                                   ? chosen_var.resolved_jar_path
+                                   : rmexe::resolve_entry_path(chosen_var.jar_rel, search_dirs);
+        std::string sp_path = !chosen_var.resolved_sp_path.empty()
+                                  ? chosen_var.resolved_sp_path
+                                  : rmexe::resolve_entry_path(chosen_var.sp_rel, search_dirs);
         std::string win_title = rmexe::title_for_lang(chosen_title, pick_lang);
         SDL_Log("RMEXE launching %s lang=%d (jar=%s, sp=%s)", chosen_title.id, static_cast<int>(pick_lang), jar_path.c_str(), sp_path.c_str());
 
@@ -1211,7 +1310,7 @@ int main(int argc, char** argv) {
             rt.set_render_fps(fps);
             rt.set_fast_forward(fast_forward);
             if (max_frames > 0) rt.set_max_frames(max_frames);
-            rt.set_game_module(chosen_var.mod);
+            rt.set_game_module(active_mod);
 
             if (!rt.init(jar_path, sp_path, "", scale, win_title)) {
                 SDL_Log("RMEXE DojaRuntime::init FAILED for %s", chosen_title.id);
@@ -1219,9 +1318,9 @@ int main(int argc, char** argv) {
             }
 
             try {
-                chosen_var.mod->static_init(rt);
-                rmexe::Ref app = chosen_var.mod->create_app_main(rt);
-                chosen_var.mod->start_app(rt, app);
+                active_mod->static_init(rt);
+                rmexe::Ref app = active_mod->create_app_main(rt);
+                active_mod->start_app(rt, app);
             } catch (const rmexe::ReturnToLauncherException&) {
                 SDL_Log("RMEXE returned to collection launcher");
                 returned_to_launcher = true;

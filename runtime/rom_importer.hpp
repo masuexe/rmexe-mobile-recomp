@@ -733,4 +733,34 @@ inline ImportResult import_rom_paths(const std::vector<std::string>& input_paths
     return st.result;
 }
 
+// Detect whether a PoN/LoN .jar has the TREZ upgrade patch applied (EN or JP v1.1+):
+// LoN adds data/new/haikei.dat; both PoN and LoN add field "bas_max_flg" to app/CpCanvas.class.
+inline bool jar_bytes_have_trez_upgrade_patch(const std::vector<uint8_t>& buf) {
+    std::vector<detail::ZipEntry> entries;
+    if (!detail::parse_zip_directory(buf, entries)) return false;
+
+    const detail::ZipEntry* cp_canvas = nullptr;
+    for (const auto& e : entries) {
+        std::string low = detail::to_lower(e.name);
+        if (low == "data/new/haikei.dat") return true;
+        if (low == "app/cpcanvas.class") cp_canvas = &e;
+    }
+    if (!cp_canvas) return false;
+
+    std::vector<uint8_t> cls_bytes;
+    if (!detail::extract_zip_entry(buf, *cp_canvas, cls_bytes)) return false;
+    static constexpr char kMarker[] = "bas_max_flg";
+    const auto* beg = cls_bytes.data();
+    const auto* end = beg + cls_bytes.size();
+    return std::search(beg, end,
+                       reinterpret_cast<const uint8_t*>(kMarker),
+                       reinterpret_cast<const uint8_t*>(kMarker) + (sizeof(kMarker) - 1)) != end;
+}
+
+inline bool jar_has_trez_upgrade_patch(const std::filesystem::path& jar_path) {
+    std::vector<uint8_t> buf;
+    if (!detail::read_file_bytes(jar_path, buf, detail::kMaxSingleRomBytes)) return false;
+    return jar_bytes_have_trez_upgrade_patch(buf);
+}
+
 } // namespace rmexe::rom_import

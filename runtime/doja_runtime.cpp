@@ -7970,6 +7970,10 @@ void set_cli_assist_drop_rank_mode(int32_t mode) { g_ui.has_cli_assist_drop_rank
 
 const AssistConfig& DojaRuntime::assist_config() const { return g_ui.assist_cfg; }
 AssistConfig& DojaRuntime::mutable_assist_config() { return g_ui.assist_cfg; }
+void DojaRuntime::save_assist_config() {
+    if (headless_ || assist_self_test_ || pvp_self_test_ || autosave_self_test_ || gba_feel_self_test_) return;
+    g_ui.save_config();
+}
 bool DojaRuntime::assist_hold_key_down() const { return g_ui.assist_hold_down; }
 void DojaRuntime::set_assist_hud_status(const AssistHudStatus& st) { g_ui.assist_hud = st; }
 std::string DojaRuntime::decode_game_bytes_to_utf8(const uint8_t* data, size_t len) const {
@@ -8780,6 +8784,7 @@ void DojaRuntime::load_sav_overlay() {
 }
 
 void DojaRuntime::save_sav_overlay() {
+    if (assist_self_test_ || pvp_self_test_ || gba_feel_self_test_) return;
     if (sp_data_.size() <= sp_header_offset_) return;
     // Persist full mutable ScratchPad image (excluding 64-byte SDK header) so local saves,
     // downloaded quests (QDawn), ranking courses (GetRank), and sys_dat all persist cleanly

@@ -480,6 +480,8 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                 "static void assist_on_after_title_load(DojaRuntime& rt, Ref cp);",
                 "static void assist_on_save_reset(DojaRuntime& rt);",
                 "static bool assist_should_bypass_en_bas_max(DojaRuntime& rt);",
+                "static void assist_sync_native_bas_max_from_config(DojaRuntime& rt);",
+                "static void assist_on_native_bas_max_toggled(DojaRuntime& rt);",
                 "static void assist_adjust_buster_damage(DojaRuntime& rt, Ref attack_obj, int32_t attack_id, int32_t owner_side);",
                 "static int32_t assist_scale_rock_damage(DojaRuntime& rt, int32_t dmg);",
                 "static bool assist_eval_field_encounter(DojaRuntime& rt, int32_t raw_encount, int32_t move_cnt);",
@@ -528,6 +530,8 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
     assist_hooks = {
         "attack_set_buster": 0,
         "attack_pow_bas_max": 0,
+        "set_bas_max": 0,
+        "load_bas_max": 0,
         "rock_hit": 0,
         "field_enc_cmp": 0,
         "field_btset": 0,
@@ -666,6 +670,8 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
             is_ranking = is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "Ranking", "()V")
             is_title2 = is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "Title2", "()V")
             is_option = is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "Option", "()V")
+            is_set_bas_max = is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "setBasMax", "()Z")
+            is_load_bas_max = is_pvp and (cls_name, m.name, m.descriptor) == ("app/CpCanvas", "loadBasMax", "()V")
             seen_exe_gfx_lock = False
             emitted_exe_join = False
             rock_flip_hook_count = 0
@@ -971,6 +977,12 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                         lines.append(f"        {{ int32_t next_gc = pop_i(); if (gba_feel_should_increment_game_cnt(rt)) {c_var} = next_gc; }}")
                     else:
                         lines.append(f"        {c_var} = pop_i();")
+                    if is_set_bas_max and ref == ("app/CpCanvas", "bas_max_flg", "I"):
+                        assist_hooks["set_bas_max"] += 1
+                        lines.append("        assist_on_native_bas_max_toggled(rt);")
+                    if is_load_bas_max and ref == ("app/CpCanvas", "bas_max_flg", "I"):
+                        assist_hooks["load_bas_max"] += 1
+                        lines.append("        assist_sync_native_bas_max_from_config(rt);")
                     if (
                         (is_battle_main or is_battle_tip)
                         and ref == ("app/CpCanvas", "now_hp", "I")
@@ -1195,6 +1207,8 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
         assert assist_hooks["save_reset"] >= 1, f"Assist hook save_reset mismatch: {assist_hooks}"
         if "sf_app_CpCanvas_bas_max_flg" in static_fields.values():
             assert assist_hooks["attack_pow_bas_max"] == 1, f"Assist hook attack_pow_bas_max mismatch: {assist_hooks}"
+            assert assist_hooks["set_bas_max"] == 1, f"Assist hook set_bas_max mismatch: {assist_hooks}"
+            assert assist_hooks["load_bas_max"] == 1, f"Assist hook load_bas_max mismatch: {assist_hooks}"
         if is_pon_pvp:
             assert spin_wait_yield_count == 5, f"Expected 5 spin-wait yields in PoN, got {spin_wait_yield_count}"
             assert assist_hooks["rank_record"] == 1, f"Assist hook rank_record mismatch: {assist_hooks}"
@@ -1260,6 +1274,7 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
         ]
     )
     if game_namespace:
+        has_trez_patch = "true" if ("sf_app_CpCanvas_bas_max_flg" in static_fields.values()) else "false"
         lines.extend(
             [
                 "",
@@ -1268,7 +1283,8 @@ def generate_cpp(jar_path: Path, out_cpp: Path, game_namespace: str = "") -> Non
                 "        generated_static_init,",
                 "        generated_create_app_main,",
                 "        generated_start_app,",
-                "        generated_process_event",
+                "        generated_process_event,",
+                f"        {has_trez_patch}",
                 "    };",
                 "    return kMod;",
                 "}",

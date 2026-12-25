@@ -159,6 +159,7 @@ struct GameModule {
     Ref (*create_app_main)(DojaRuntime& rt) = nullptr;
     void (*start_app)(DojaRuntime& rt, Ref app_ref) = nullptr;
     void (*process_event)(DojaRuntime& rt, Ref canvas_ref, int32_t type, int32_t param) = nullptr;
+    bool has_trez_upgrade_patch = false;
 };
 
 struct SaveSlotSummary {
@@ -356,6 +357,7 @@ public:
     void trigger_autosave_badge();
     const AssistConfig& assist_config() const;
     AssistConfig& mutable_assist_config();
+    void save_assist_config();
     bool assist_hold_key_down() const;
     void set_assist_hud_status(const AssistHudStatus& st);
     std::string decode_game_bytes_to_utf8(const uint8_t* data, size_t len) const;
