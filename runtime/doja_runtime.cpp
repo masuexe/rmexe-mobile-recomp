@@ -4755,8 +4755,7 @@ struct UiInputManager {
     }
 
     bool has_uploaded_texture(SDL_Texture* tex_hd) const {
-        const bool use_hd = (hd_font_mode && tex_hd != nullptr);
-        return use_hd ? !uploaded_hd.empty() : uploaded_pix_valid;
+        return (hd_font_mode && tex_hd != nullptr && !uploaded_hd.empty()) || uploaded_pix_valid;
     }
 
     bool can_reuse_uploaded_texture(uint64_t sig, SDL_Texture* tex_hd) const {
@@ -10140,7 +10139,7 @@ void DojaRuntime::sleep_ms(int64_t ms) {
                 rem_ms = std::chrono::duration<double, std::milli>(deadline - now).count();
                 since_present_ms = std::chrono::duration<double, std::milli>(now - g_ui.last_present_tp).count();
             }
-            int64_t sleep_slice = static_cast<int64_t>(std::ceil(std::clamp(15.0 - since_present_ms, 1.0, 15.0)));
+            int64_t sleep_slice = static_cast<int64_t>(std::ceil(std::clamp(15.0 - since_present_ms, 1.0, 2.0)));
             int64_t rem_i = std::max<int64_t>(1, static_cast<int64_t>(std::floor(rem_ms)));
             std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(sleep_slice, rem_i)));
         }

@@ -195,8 +195,11 @@ void check_backdrop(rmexe::DojaRuntime& rt, SDL_Renderer* renderer, Uint32 windo
     fill_rect(0, 0, 240, 240); // Half-drawn sentinel while Graphics is locked.
     Slot sleep_arg[]{Slot(int64_t{120})};
     rt.invoke_external("java/lang/Thread", "sleep", "(J)V", sleep_arg, 1);
-    require(rt.sdl_present_count() - p2 >= 3,
-            "locked Thread.sleep failed to pump 60 FPS repeat frames");
+    const uint64_t sleep_presents = rt.sdl_present_count() - p2;
+    if (sleep_presents < 3) {
+        throw std::runtime_error("locked Thread.sleep failed to pump 60 FPS repeat frames (got " +
+                                 std::to_string(sleep_presents) + ")");
+    }
     require(read_pixel() == 0x446688u,
             "locked Thread.sleep exposed half-drawn framebuffer pixels");
     unlock_gfx();
