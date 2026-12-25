@@ -38,8 +38,10 @@ struct GbaFeelLocalState {
     int32_t panel_warn[3][6] = {};
 
     // 60 Hz Menu / Custom Screen key auto-repeat state
-    int32_t repeat_dir_mask = 0;
+    int32_t repeat_key_mask = 0;
     int repeat_hold_frames = 0;
+    int last_menu_no = -1;
+    int32_t unconsumed_menu_key = 0;
 
     void reset_battle() {
         move_warp_frames = 0;
@@ -57,21 +59,26 @@ struct GbaFeelLocalState {
         sub_phase = 0;
         subtick_engaged = false;
         reset_battle();
-        repeat_dir_mask = 0;
+        repeat_key_mask = 0;
         repeat_hold_frames = 0;
+        last_menu_no = -1;
+        unconsumed_menu_key = 0;
     }
 };
 
 static GbaFeelLocalState g_gba_feel;
 
-static constexpr int32_t kGbaKeyLeft   = (1 << 0x10); // 65536
-static constexpr int32_t kGbaKeyUp     = (1 << 0x11); // 131072
-static constexpr int32_t kGbaKeyRight  = (1 << 0x12); // 262144
-static constexpr int32_t kGbaKeyDown   = (1 << 0x13); // 524288
-static constexpr int32_t kGbaKeySelect = (1 << 0x14); // 1048576 (A / Chip)
-static constexpr int32_t kGbaKeySoft1  = (1 << 0x15); // 2097152 (L / Custom)
-static constexpr int32_t kGbaKeySoft2  = (1 << 0x16); // 4194304 (R / Custom)
-static constexpr int32_t kGbaKeyDirAll = kGbaKeyLeft | kGbaKeyUp | kGbaKeyRight | kGbaKeyDown;
+static constexpr int32_t kGbaKeyPageUp   = (1 << 0x01); // 2 (KEY_1: Menu page up)
+static constexpr int32_t kGbaKeyPageDown = (1 << 0x04); // 16 (KEY_4: Menu page down)
+static constexpr int32_t kGbaKeyLeft     = (1 << 0x10); // 65536
+static constexpr int32_t kGbaKeyUp       = (1 << 0x11); // 131072
+static constexpr int32_t kGbaKeyRight    = (1 << 0x12); // 262144
+static constexpr int32_t kGbaKeyDown     = (1 << 0x13); // 524288
+static constexpr int32_t kGbaKeySelect   = (1 << 0x14); // 1048576 (A / Chip)
+static constexpr int32_t kGbaKeySoft1    = (1 << 0x15); // 2097152 (L / Custom)
+static constexpr int32_t kGbaKeySoft2    = (1 << 0x16); // 4194304 (R / Custom)
+static constexpr int32_t kGbaKeyDirAll   = kGbaKeyLeft | kGbaKeyUp | kGbaKeyRight | kGbaKeyDown;
+static constexpr int32_t kGbaKeyMenuRepeatMask = kGbaKeyUp | kGbaKeyDown | kGbaKeyPageUp | kGbaKeyPageDown;
 static constexpr int32_t kGbaKeyBusterMask = 2048 | 512 | 1024 | 128; // #, 9, *, 7
 
 static bool gba_feel_battle_eligible(DojaRuntime& rt) {
@@ -724,48 +731,70 @@ static void gba_feel_render_battle_subtick(DojaRuntime& rt, Ref cp) {
     rt.interp_pop_exclude();
 }
 
-// Feed buffered non-battle key presses and GBA-style D-pad auto-repeat into CpCanvas.key
-static void gba_feel_feed_menu_keys(DojaRuntime& rt, bool allow_dir_repeat) {
+// Feed buffered non-battle key presses and GBA-style auto-repeat into CpCanvas.key
+static void gba_feel_feed_menu_keys(DojaRuntime& rt, int32_t repeat_mask) {
+    bool has_fresh_key = false;
     if (sf_app_CpCanvas_key != 0) {
-        // CpCanvas.key already carries the fresh press from processEvent(); drain the matching
-        // buffer channel so the exact same keypress is never replayed on the following 60 Hz frame.
         int32_t cur = sf_app_CpCanvas_key;
-        if (cur & kGbaKeyDirAll) (void)rt.consume_buffered_dir();
-        else if (cur == kGbaKeySelect) (void)rt.consume_buffered_select();
-        else if (cur == kGbaKeySoft1 || cur == kGbaKeySoft2) (void)rt.consume_buffered_softkey();
-        else (void)rt.consume_buffered_other();
+        if (cur != g_gba_feel.unconsumed_menu_key) {
+            // CpCanvas.key already carries a fresh press from processEvent(); drain the matching
+            // buffer channel so the exact same keypress is never replayed on the following 60 Hz frame.
+            if (cur & kGbaKeyDirAll) (void)rt.consume_buffered_dir();
+            else if (cur == kGbaKeySelect) (void)rt.consume_buffered_select();
+            else if (cur == kGbaKeySoft1 || cur == kGbaKeySoft2) (void)rt.consume_buffered_softkey();
+            else (void)rt.consume_buffered_other();
+            has_fresh_key = true;
+        } else {
+            // Previous frame left an unhandled key in CpCanvas.key (e.g. Left in Folder Edit);
+            // let any newly buffered press or scheduled repeat supersede it cleanly.
+            int32_t k = rt.consume_buffered_dir();
+            if (k == 0 && rt.consume_buffered_select()) k = kGbaKeySelect;
+            if (k == 0) k = rt.consume_buffered_softkey();
+            if (k == 0) k = rt.consume_buffered_other();
+            if (k != 0) {
+                sf_app_CpCanvas_key = k;
+                has_fresh_key = true;
+            }
+        }
     } else {
         int32_t k = rt.consume_buffered_dir();
         if (k == 0 && rt.consume_buffered_select()) k = kGbaKeySelect;
         if (k == 0) k = rt.consume_buffered_softkey();
         if (k == 0) k = rt.consume_buffered_other();
-        if (k != 0) sf_app_CpCanvas_key = k;
+        if (k != 0) {
+            sf_app_CpCanvas_key = k;
+            has_fresh_key = true;
+        }
     }
-    if (!allow_dir_repeat) {
-        g_gba_feel.repeat_dir_mask = 0;
+    if (repeat_mask == 0) {
+        g_gba_feel.repeat_key_mask = 0;
         g_gba_feel.repeat_hold_frames = 0;
         return;
     }
-    int32_t held_dir = rt.current_keypad_state() & kGbaKeyDirAll;
-    if (held_dir == 0) {
-        g_gba_feel.repeat_dir_mask = 0;
+    int32_t held_rep = rt.current_keypad_state() & repeat_mask;
+    if (held_rep == 0) {
+        g_gba_feel.repeat_key_mask = 0;
         g_gba_feel.repeat_hold_frames = 0;
         return;
     }
-    if (held_dir == g_gba_feel.repeat_dir_mask) {
+    if (held_rep == g_gba_feel.repeat_key_mask) {
         ++g_gba_feel.repeat_hold_frames;
-        // Initial delay 12 frames (~200 ms), then repeat every 4 frames (~67 ms)
-        if (g_gba_feel.repeat_hold_frames >= 12 &&
-            ((g_gba_feel.repeat_hold_frames - 12) % 4) == 0 &&
-            sf_app_CpCanvas_key == 0) {
-            int dir = gba_feel_mask_to_move_dir(held_dir);
-            if (dir == 1) sf_app_CpCanvas_key = kGbaKeyLeft;
-            else if (dir == 2) sf_app_CpCanvas_key = kGbaKeyUp;
-            else if (dir == 3) sf_app_CpCanvas_key = kGbaKeyRight;
-            else if (dir == 4) sf_app_CpCanvas_key = kGbaKeyDown;
+        // Match original 15 Hz DoJa Menu (4 ticks = 248 ms delay, 1 tick = 62 ms repeat)
+        // and GBA Battle Network cadence: 15 frames (250 ms) initial delay, then every 4 frames (66.7 ms)
+        constexpr int kRepeatDelayFrames = 15;
+        constexpr int kRepeatPeriodFrames = 4;
+        if (g_gba_feel.repeat_hold_frames >= kRepeatDelayFrames &&
+            ((g_gba_feel.repeat_hold_frames - kRepeatDelayFrames) % kRepeatPeriodFrames) == 0 &&
+            !has_fresh_key) {
+            if (held_rep & kGbaKeyUp)            sf_app_CpCanvas_key = kGbaKeyUp;
+            else if (held_rep & kGbaKeyDown)     sf_app_CpCanvas_key = kGbaKeyDown;
+            else if (held_rep & kGbaKeyRight)    sf_app_CpCanvas_key = kGbaKeyRight;
+            else if (held_rep & kGbaKeyLeft)     sf_app_CpCanvas_key = kGbaKeyLeft;
+            else if (held_rep & kGbaKeyPageUp)   sf_app_CpCanvas_key = kGbaKeyPageUp;
+            else if (held_rep & kGbaKeyPageDown) sf_app_CpCanvas_key = kGbaKeyPageDown;
         }
     } else {
-        g_gba_feel.repeat_dir_mask = held_dir;
+        g_gba_feel.repeat_key_mask = held_rep;
         g_gba_feel.repeat_hold_frames = 0;
     }
 }
@@ -904,11 +933,39 @@ static bool gba_feel_tick_override(DojaRuntime& rt, Ref cp) {
         g_gba_feel.subtick_engaged = true;
         const int phase = g_gba_feel.sub_phase;
         rt.interp_set_subtick_phase(true, 3);
-        gba_feel_feed_menu_keys(rt, true);
         if (cur_scene == 2) {
+            gba_feel_feed_menu_keys(rt, kGbaKeyDirAll);
             fn_app_CpCanvas_BattleTip_____V(rt, cp);
+            g_gba_feel.unconsumed_menu_key = sf_app_CpCanvas_key;
         } else {
-            fn_app_CpCanvas_Menu_____V(rt, cp);
+            if (sf_app_CpCanvas_menu_no != g_gba_feel.last_menu_no) {
+                g_gba_feel.last_menu_no = sf_app_CpCanvas_menu_no;
+                g_gba_feel.repeat_key_mask = 0;
+                g_gba_feel.repeat_hold_frames = 0;
+                g_gba_feel.unconsumed_menu_key = 0;
+            }
+            // CpCanvas.Menu() has its own 15 Hz getKeypadState()+key_cnt auto-repeat
+            // for Up/Down/KEY_1/KEY_4 (4-tick delay, then every tick). Running Menu()
+            // at 60 Hz without masking those bits accelerates scrolling 4x (60 items/sec
+            // after 67 ms). Mask them out so 60 Hz repeat is paced solely by
+            // gba_feel_feed_menu_keys() at authentic 250 ms delay / 66.7 ms cadence.
+            const int32_t repeat_mask = (sf_app_CpCanvas_option_flg == 0) ? kGbaKeyMenuRepeatMask : 0;
+            gba_feel_feed_menu_keys(rt, repeat_mask);
+            rt.set_keypad_mask_out(kGbaKeyMenuRepeatMask);
+            try {
+                fn_app_CpCanvas_Menu_____V(rt, cp);
+            } catch (...) {
+                rt.set_keypad_mask_out(0);
+                throw;
+            }
+            rt.set_keypad_mask_out(0);
+            g_gba_feel.unconsumed_menu_key = sf_app_CpCanvas_key;
+            if (sf_app_CpCanvas_menu_no != g_gba_feel.last_menu_no) {
+                g_gba_feel.last_menu_no = sf_app_CpCanvas_menu_no;
+                g_gba_feel.repeat_key_mask = 0;
+                g_gba_feel.repeat_hold_frames = 0;
+                g_gba_feel.unconsumed_menu_key = 0;
+            }
         }
         g_gba_feel.sub_phase = (phase + 1) & 3;
         return true;
@@ -1181,10 +1238,110 @@ static void gba_feel_run_self_test(DojaRuntime& rt, Ref cp) {
     rt.clear_input_buffer();
     rt.push_buffered_key(0x12); // KEY_RIGHT
     sf_app_CpCanvas_key = kGbaKeyRight;
-    gba_feel_feed_menu_keys(rt, false);
+    gba_feel_feed_menu_keys(rt, 0);
     sf_app_CpCanvas_key = 0; // consumed by BattleTip on frame 1
-    gba_feel_feed_menu_keys(rt, false);
+    gba_feel_feed_menu_keys(rt, 0);
     check(sf_app_CpCanvas_key == 0, "Single menu D-pad press is not replayed twice via buffer");
+
+    // 4g. Folder Edit (scene == 4, menu_no == 2) 60 Hz hold-to-scroll pacing:
+    // Native Menu() getKeypadState()+key_cnt must be masked so holding Down does NOT scroll at 60 items/sec.
+    // Expected: frame 0 initial press (+1), frames 1..14 idle (250 ms hold delay), frame 15 (+1),
+    // then +1 every 4 frames (66.7 ms -> ~15 items/sec). Total after 20 frames (0..19) = 3 steps!
+    {
+        g_gba_feel.reset_all();
+        rt.clear_input_buffer();
+        sf_app_CpCanvas_scene = 4;
+        sf_app_CpCanvas_option_flg = 0;
+        sf_app_CpCanvas_mes_flg = 0;
+        sf_app_CpCanvas_sort = -1;
+        sf_app_CpCanvas_menu_no = 2;
+        sf_app_CpCanvas_menu_sel = 0;
+        sf_app_CpCanvas_menu_cnt = -1;
+        sf_app_CpCanvas_sel_tip = 0;
+        sf_app_CpCanvas_sel_jou = 0;
+        sf_app_CpCanvas_tmp_tip = -1;
+        sf_app_CpCanvas_key = 0;
+        sf_app_CpCanvas_key_cnt = 0;
+        g_gba_feel.last_scene = 4;
+
+        // Prime MenuMake(2) with no key held
+        rt.set_keypad_override(true, 0);
+        check(gba_feel_tick_override(rt, cp), "Folder Edit (scene=4) handled by Mode B override");
+        check(sf_app_CpCanvas_sel_tip == 0, "Folder Edit starts at sel_tip == 0");
+
+        // Press & hold Down: frame 0 delivers initial press via CpCanvas.key + keypad state
+        rt.set_keypad_override(true, kGbaKeyDown);
+        sf_app_CpCanvas_key = kGbaKeyDown;
+        gba_feel_tick_override(rt, cp); // frame 0 -> sel_tip 0 -> 1
+        check(sf_app_CpCanvas_sel_tip == 1, "Folder Edit initial Down press moves 1 step immediately");
+
+        // Frames 1..14 (233 ms): must NOT scroll during initial repeat delay
+        for (int f = 1; f <= 14; ++f) {
+            gba_feel_tick_override(rt, cp);
+        }
+        check(sf_app_CpCanvas_sel_tip == 1, "Folder Edit holds steady during 15-frame (250 ms) initial delay");
+
+        // Frame 15 (250 ms): first auto-repeat step
+        gba_feel_tick_override(rt, cp);
+        check(sf_app_CpCanvas_sel_tip == 2, "Folder Edit first repeat fires at frame 15 (250 ms)");
+
+        // Frames 16..18: steady; Frame 19: second auto-repeat step (4-frame / 66.7 ms cadence)
+        for (int f = 16; f <= 18; ++f) {
+            gba_feel_tick_override(rt, cp);
+        }
+        check(sf_app_CpCanvas_sel_tip == 2, "Folder Edit waits full 4-frame repeat period between steps");
+        gba_feel_tick_override(rt, cp);
+        check(sf_app_CpCanvas_sel_tip == 3, "Folder Edit second repeat fires at frame 19 (+66.7 ms)");
+
+        // Tapping an unhandled key (Left in Folder Edit) while still holding Down must NOT block repeats
+        rt.set_keypad_override(true, kGbaKeyDown | kGbaKeyLeft);
+        sf_app_CpCanvas_key = kGbaKeyLeft;
+        gba_feel_tick_override(rt, cp); // frame 20: Menu() ignores Left, leaves CpCanvas.key == kGbaKeyLeft
+        check(sf_app_CpCanvas_key == kGbaKeyLeft, "Folder Edit leaves unhandled Left in CpCanvas.key");
+        rt.set_keypad_override(true, kGbaKeyDown);
+        for (int f = 21; f <= 27; ++f) {
+            gba_feel_tick_override(rt, cp);
+        }
+        check(sf_app_CpCanvas_sel_tip == 5,
+              "Unhandled stale key in CpCanvas.key does not block held Down auto-repeat");
+
+        // PageDown (KEY_4) hold also repeats at the same paced cadence (jumps +7 on press, +7 at frame 15)
+        rt.set_keypad_override(true, 0);
+        gba_feel_tick_override(rt, cp);
+        rt.set_keypad_override(true, kGbaKeyPageDown);
+        sf_app_CpCanvas_key = kGbaKeyPageDown;
+        gba_feel_tick_override(rt, cp); // frame 0 -> +7 (sel_tip 5 -> 12)
+        check(sf_app_CpCanvas_sel_tip == 12, "Folder Edit PageDown jumps 7 items on initial press");
+        for (int f = 1; f <= 14; ++f) {
+            gba_feel_tick_override(rt, cp);
+        }
+        check(sf_app_CpCanvas_sel_tip == 12, "Folder Edit PageDown holds steady during 15-frame initial delay");
+        gba_feel_tick_override(rt, cp); // frame 15 -> +7 (sel_tip 12 -> 19)
+        check(sf_app_CpCanvas_sel_tip == 19, "Folder Edit PageDown repeats at frame 15 (+7 items)");
+
+        // Holding Right in Chip Library (menu_no == 4, where each Right increments menu_sel 0->1->2->3)
+        // must advance menu_sel exactly once (no horizontal auto-repeat in Menu).
+        rt.set_keypad_override(true, 0);
+        sf_app_CpCanvas_menu_no = 4;
+        sf_app_CpCanvas_menu_sel = 0;
+        sf_app_CpCanvas_menu_cnt = -1;
+        sf_app_CpCanvas_sel_tip = 0;
+        sf_app_CpCanvas_sel_jou = 0;
+        sf_app_CpCanvas_key = 0;
+        gba_feel_tick_override(rt, cp); // Prime MenuMake(4)
+        check(sf_app_CpCanvas_menu_sel == 0, "Chip Library starts at tab 0");
+        rt.set_keypad_override(true, kGbaKeyRight);
+        sf_app_CpCanvas_key = kGbaKeyRight;
+        for (int f = 0; f < 25; ++f) {
+            gba_feel_tick_override(rt, cp);
+        }
+        check(sf_app_CpCanvas_menu_sel == 1,
+              "Chip Library Right hold advances exactly 1 tab (no horizontal auto-repeat)");
+
+        rt.set_keypad_override(true, 0);
+        sf_app_CpCanvas_scene = 1;
+        g_gba_feel.reset_all();
+    }
 
     // 5. Overworld 60 Hz step split conservation (map_sp = 5 -> sum across 4 sub-ticks == 5)
     int32_t sum_sp = 0;

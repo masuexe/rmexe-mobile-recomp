@@ -10708,7 +10708,7 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
         if (m == "getGraphics") return Slot(screen_graphics_ref_);
         if (m == "getKeypadState") {
             if (keypad_override_enabled_) {
-                return Slot(keypad_override_mask_);
+                return Slot(keypad_override_mask_ & ~keypad_mask_out_);
             }
             poll_events();
             return Slot(keypad_state_ & ~keypad_mask_out_);
