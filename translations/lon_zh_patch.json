@@ -334,6 +334,18 @@
     "app.Okimono#0": {
       "jp_fnv1a": "0x08299fb080b690c1",
       "zh": "遭报应"
+    },
+    "v11:app.CpCanvas#181": {
+      "jp_fnv1a": "0x42c330cdfb5541bb",
+      "zh": "音效　　　　　 ：　"
+    },
+    "v11:app.CpCanvas#202": {
+      "jp_fnv1a": "0xf9fbdb4b942c94d7",
+      "zh": "洛克炮MAX模式　：　"
+    },
+    "v11:app.CpCanvas#205": {
+      "jp_fnv1a": "0x150f14a6896c6233",
+      "zh": "背景　　　　　 ：　"
     }
   },
   "streams": {
@@ -69908,6 +69920,158 @@
           ]
         }
       }
+    }
+  },
+  "extra_records": {
+    "v11:sp:11#193": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x3ac79bac0004ac5d",
+      "zh": [
+        "洛克炮攻击力强化模式。",
+        "（不会记录删除时间。）",
+        ""
+      ]
+    },
+    "v11:sp:11#194": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xdcab1957c255ad15",
+      "zh": [
+        "切换背景动画的ON／OFF。",
+        "",
+        ""
+      ]
+    },
+    "v11:jar:data/quest/28/s.jar#13": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xe0b5a0c79303610f",
+      "zh": [
+        "获得了战斗芯片",
+        "「定时炸弹1　H」！",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/3/s.dat#4#94": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x97753f92a22fd12c",
+      "zh": [
+        "您想听听哪种变形武装的",
+        "使用说明呢？",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/3/s.dat#4#95": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x98f28290b81aa473",
+      "zh": [
+        "　闪电　　　　　　水之",
+        "",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/3/s.dat#4#96": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x4c97698833bf5fa8",
+      "zh": [
+        "闪电武装是使用雷系统的芯片",
+        "来发动变形的。",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/3/s.dat#4#97": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x1e3fe8c385c5a6ee",
+      "zh": [
+        "使用这种变形武装时，所有",
+        "雷属性芯片的攻击力都会统一",
+        "+20。"
+      ]
+    },
+    "v11:jar:data/scenario/3/s.dat#4#100": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xa2d11146f326ec7f",
+      "zh": [
+        "此外还会附加使用水属性芯片",
+        "时，回复最大HP的5％这一",
+        "特殊能力。"
+      ]
+    },
+    "v11:jar:data/scenario/4/s.dat#5#19": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x767e072a06a1ee13",
+      "zh": [
+        "　闪电　　　　　　水之",
+        "　战斧",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/5/s.dat#5#97": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xff281d2571453dab",
+      "zh": [
+        "　闪电　　　　　　水之",
+        "　战斧　　　　　　侦察",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/6/s.dat#5#58": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xcd2644b34390c52c",
+      "zh": [
+        "　闪电　　　　　　水之",
+        "　战斧　　　　　　侦察",
+        "　布鲁斯"
+      ]
+    },
+    "v11:jar:data/scenario/7/s.dat#4#36": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x4acbae86339909e9",
+      "zh": [
+        "……在您获得新的武装之前，",
+        "我都没有工作可做。",
+        ""
+      ]
+    },
+    "v11:jar:data/scenario/8/s.dat#5#20": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x5bf40ea0000160db",
+      "zh": [
+        "即便如此，您还是要听听关于",
+        "变形武装的使用说明吗？",
+        "　是　　　　　　　否"
+      ]
+    },
+    "v11:jar:data/scenario/8/s.dat#5#135": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0x103ecb774c0d8ed7",
+      "zh": [
+        "　闪电　　　　　　水之",
+        "　战斧　　　　　　侦察",
+        "　布鲁斯　　　　　烈焰"
+      ]
+    },
+    "v11:jar:data/scenario/8/s.dat#5#156": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xf94f043fc8a46da6",
+      "zh": [
+        "另外，在改装画面最初可选择",
+        "的芯片数量也会＋1。",
+        ""
+      ]
     }
   }
 }

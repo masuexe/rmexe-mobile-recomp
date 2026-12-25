@@ -998,6 +998,14 @@
     "app.Mail#12": {
       "jp_fnv1a": "0x788d9f717f8544e5",
       "zh": "光热斗先生"
+    },
+    "v11:app.CpCanvas#248": {
+      "jp_fnv1a": "0x42c330cdfb5541bb",
+      "zh": "音效　　　　　 ：　"
+    },
+    "v11:app.CpCanvas#376": {
+      "jp_fnv1a": "0xf9fbdb4b942c94d7",
+      "zh": "洛克炮MAX模式　：　"
     }
   },
   "streams": {
@@ -52011,6 +52019,18 @@
           ]
         }
       }
+    }
+  },
+  "extra_records": {
+    "v11:sp:11#194": {
+      "line_bytes": 30,
+      "lines_per_record": 3,
+      "jp_fnv1a": "0xc3c3f764be2578d4",
+      "zh": [
+        "洛克炮攻击力强化模式。",
+        "（在排名战中会自动OFF。）",
+        ""
+      ]
     }
   }
 }

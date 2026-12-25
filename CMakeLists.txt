@@ -123,10 +123,24 @@ else()
 endif()
 target_link_libraries(test_rom_importer PRIVATE ${RMEXE_ZLIB_LIBS})
 
+# Unit test for localization overlay & v1.1 record-level fallback (localization.hpp)
+add_executable(test_localization
+    tests/test_localization.cpp
+)
+target_include_directories(test_localization PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+if(MSVC)
+    target_compile_options(test_localization PRIVATE /O2 /W3 /utf-8)
+else()
+    target_compile_options(test_localization PRIVATE -O2 -Wall -Wextra)
+endif()
+
 # Renderer ownership regression; runs with synthetic data and SDL's dummy drivers.
 add_executable(test_launcher_sdl_lifecycle tests/test_launcher_sdl_lifecycle.cpp)
 target_link_libraries(test_launcher_sdl_lifecycle PRIVATE doja_runtime)
 enable_testing()
+add_test(NAME localization COMMAND test_localization)
 add_test(NAME launcher_sdl_lifecycle COMMAND test_launcher_sdl_lifecycle)
 # A mistaken Quit selection also exits with code 0, before the assertions run.
 set_tests_properties(launcher_sdl_lifecycle PROPERTIES

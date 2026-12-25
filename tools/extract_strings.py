@@ -434,6 +434,81 @@ def jp_entry_hash(jp: Any) -> str:
     return fnv1a_64(text.encode("utf-8"))
 
 
+def normalize_record_key(lines: list[str]) -> tuple[str, ...]:
+    return tuple("".join(ch for ch in s if ord(ch) >= 0x20) for s in lines)
+
+
+def has_visible_record(lines: list[str]) -> bool:
+    return any(any(ord(ch) > 0x20 for ch in s) for s in lines)
+
+
+def extract_v11_additions(
+    game: str,
+    base_doc: dict[str, Any],
+    v11_jp_jar_path: Path,
+    v11_jp_sp_path: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract only new/changed class_strings and fixed-stream records from a TREZ v1.1 JP ROM."""
+    v11_doc = extract_game_json(game, v11_jp_jar_path, v11_jp_sp_path, None, None)
+
+    base_cls_jp = {str(x.get("jp", "")) for x in base_doc.get("class_strings", [])}
+    extra_cls: list[dict[str, Any]] = []
+    for item in v11_doc.get("class_strings", []):
+        jp = str(item.get("jp", ""))
+        if jp and jp not in base_cls_jp:
+            base_cls_jp.add(jp)
+            extra_cls.append(
+                {
+                    "id": f"v11:{item['id']}",
+                    "jp": jp,
+                    "en": "",
+                    "zh": "",
+                }
+            )
+
+    base_records_by_shape: dict[tuple[int, int], set[tuple[str, ...]]] = {}
+    for st in base_doc.get("streams", []):
+        if st.get("format") != "fixed":
+            continue
+        shape = (int(st.get("line_bytes", 30)), int(st.get("lines_per_record", 1)))
+        known = base_records_by_shape.setdefault(shape, set())
+        for e in st.get("entries", []):
+            jp = e.get("jp")
+            lines = [jp] if isinstance(jp, str) else list(jp or [])
+            known.add(normalize_record_key(lines))
+
+    extra_records: list[dict[str, Any]] = []
+    for st in v11_doc.get("streams", []):
+        if st.get("format") != "fixed":
+            continue
+        lb = int(st.get("line_bytes", 30))
+        lpr = int(st.get("lines_per_record", 1))
+        shape = (lb, lpr)
+        known = base_records_by_shape.setdefault(shape, set())
+        sid = str(st.get("id", ""))
+        for e in st.get("entries", []):
+            jp = e.get("jp")
+            lines = [jp] if isinstance(jp, str) else list(jp or [])
+            key = normalize_record_key(lines)
+            if not has_visible_record(list(key)):
+                continue
+            if key in known:
+                continue
+            known.add(key)
+            extra_records.append(
+                {
+                    "id": f"v11:{sid}#{e.get('index')}",
+                    "line_bytes": lb,
+                    "lines_per_record": lpr,
+                    "jp": key[0] if lpr == 1 else list(key),
+                    "en": "",
+                    "zh": "" if lpr == 1 else [],
+                }
+            )
+
+    return extra_cls, extra_records
+
+
 def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
     doc = json.loads(source_json.read_text(encoding="utf-8"))
     cls_out: dict[str, dict[str, Any]] = {}
@@ -464,6 +539,34 @@ def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
             }
             rec_count += len(entries_out)
 
+    extra_out: dict[str, dict[str, Any]] = {}
+    for rec in doc.get("extra_records", []):
+        zh = rec.get("zh")
+        if has_nonempty_zh(zh):
+            extra_out[str(rec["id"])] = {
+                "line_bytes": int(rec.get("line_bytes", 30)),
+                "lines_per_record": int(rec.get("lines_per_record", 3)),
+                "jp_fnv1a": jp_entry_hash(rec.get("jp")),
+                "zh": zh,
+            }
+            rec_count += 1
+
+    # Preserve existing tracked v11:* patch entries when re-exporting from a vanilla-only JSON
+    # (e.g. clean checkout without v1.1 ROMs) so --export-patch never silently drops v1.1 translations.
+    if patch_out.is_file():
+        try:
+            old_patch = json.loads(patch_out.read_text(encoding="utf-8"))
+        except Exception:
+            old_patch = None
+        if isinstance(old_patch, dict) and old_patch.get("format") == "zh_patch":
+            for cid, item in old_patch.get("class_strings", {}).items():
+                if str(cid).startswith("v11:") and cid not in cls_out:
+                    cls_out[cid] = item
+            for rid, item in old_patch.get("extra_records", {}).items():
+                if rid not in extra_out:
+                    extra_out[rid] = item
+                    rec_count += 1
+
     patch_doc = {
         "schema_version": 1,
         "format": "zh_patch",
@@ -471,6 +574,8 @@ def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
         "class_strings": cls_out,
         "streams": streams_out,
     }
+    if extra_out:
+        patch_doc["extra_records"] = extra_out
     patch_out.parent.mkdir(parents=True, exist_ok=True)
     patch_out.write_text(json.dumps(patch_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return len(cls_out), rec_count
@@ -534,6 +639,28 @@ def apply_zh_patch(doc: dict[str, Any], patch_path: Path, overwrite: bool = True
             else:
                 skipped += 1
 
+    extra_patch = patch.get("extra_records", {})
+    extra_by_hash: dict[str, Any] = {}
+    for item in extra_patch.values():
+        h = item.get("jp_fnv1a", "")
+        if h and h not in extra_by_hash:
+            extra_by_hash[h] = item.get("zh")
+    for rec in doc.get("extra_records", []):
+        if not overwrite and has_nonempty_zh(rec.get("zh")):
+            continue
+        rid = str(rec.get("id", ""))
+        jhash = jp_entry_hash(rec.get("jp"))
+        if rid in extra_patch:
+            item = extra_patch[rid]
+            if item.get("jp_fnv1a") == jhash:
+                rec["zh"] = item.get("zh")
+                applied += 1
+            else:
+                skipped += 1
+        elif jhash in extra_by_hash:
+            rec["zh"] = extra_by_hash[jhash]
+            applied += 1
+
     return applied, skipped
 
 
@@ -566,6 +693,15 @@ def merge_existing_translations(new_doc: dict[str, Any], old_path: Path) -> int:
             entry["zh"] = old_by_jp[jp]
             merged_count += 1
 
+    # Preserve existing v11:* class_strings when re-extracting without v1.1 ROMs
+    new_cls_jp = {str(e.get("jp", "")) for e in new_doc.get("class_strings", [])}
+    for old_e in old_doc.get("class_strings", []):
+        if str(old_e.get("id", "")).startswith("v11:") and str(old_e.get("jp", "")) not in new_cls_jp:
+            new_doc["class_strings"].append(old_e)
+            new_cls_jp.add(str(old_e.get("jp", "")))
+            if has_nonempty_zh(old_e.get("zh")):
+                merged_count += 1
+
     old_streams: dict[str, dict[int, tuple[Any, Any]]] = {}
     for st in old_doc.get("streams", []):
         sid = st.get("id", "")
@@ -585,6 +721,28 @@ def merge_existing_translations(new_doc: dict[str, Any], old_path: Path) -> int:
             if idx in smap and smap[idx][0] == e.get("jp"):
                 e["zh"] = smap[idx][1]
                 merged_count += 1
+
+    # Preserve existing extra_records (e.g. TREZ v1.1 additions) if not freshly extracted,
+    # or merge their zh translations onto freshly extracted extra_records.
+    old_extra = old_doc.get("extra_records", [])
+    if old_extra:
+        if "extra_records" not in new_doc or not new_doc["extra_records"]:
+            new_doc["extra_records"] = old_extra
+            merged_count += sum(1 for r in old_extra if has_nonempty_zh(r.get("zh")))
+        else:
+            old_extra_by_key: dict[tuple[Any, ...], Any] = {}
+            for r in old_extra:
+                if has_nonempty_zh(r.get("zh")):
+                    jp = r.get("jp")
+                    lines = [jp] if isinstance(jp, str) else list(jp or [])
+                    old_extra_by_key[normalize_record_key(lines)] = r.get("zh")
+            for r in new_doc["extra_records"]:
+                jp = r.get("jp")
+                lines = [jp] if isinstance(jp, str) else list(jp or [])
+                k = normalize_record_key(lines)
+                if k in old_extra_by_key:
+                    r["zh"] = old_extra_by_key[k]
+                    merged_count += 1
 
     return merged_count
 
@@ -657,6 +815,33 @@ def validate_translation_json(json_path: Path) -> bool:
                         f"[{sid}#{idx}] marker '{marker}' count mismatch: jp={jp_joined.count(marker)} zh={zh_joined.count(marker)}"
                     )
 
+    for rec in doc.get("extra_records", []):
+        zh = rec.get("zh")
+        if not has_nonempty_zh(zh):
+            continue
+        translated_rec += 1
+        rid = rec.get("id", "extra")
+        lb = int(rec.get("line_bytes", 30))
+        jp = rec.get("jp")
+        jp_lines = [jp] if isinstance(jp, str) else list(jp or [])
+        zh_lines = [zh] if isinstance(zh, str) else list(zh or [])
+        if len(zh_lines) > len(jp_lines):
+            errors.append(
+                f"[{rid}] zh has {len(zh_lines)} lines, exceeds slot capacity {len(jp_lines)}"
+            )
+        for li, zline in enumerate(zh_lines):
+            blen = doja_byte_len(zline)
+            if blen > lb:
+                errors.append(f"[{rid} line {li}] {blen} bytes > limit {lb}: {zline!r}")
+        jp_joined = "\n".join(jp_lines)
+        zh_joined = "\n".join(zh_lines)
+        for marker in ("\uFFE5", "\uFF04", "\uFF03"):
+            if jp_joined.count(marker) != zh_joined.count(marker):
+                errors.append(
+                    f"[{rid}] marker '{marker}' count mismatch: jp={jp_joined.count(marker)} zh={zh_joined.count(marker)}"
+                )
+
+    total_rec += len(doc.get("extra_records", []))
     print(
         f"[validate] {json_path}: class_strings={translated_cls}/{total_cls}, "
         f"stream_records={translated_rec}/{total_rec}, errors={len(errors)}, warnings={len(warnings)}"
@@ -673,6 +858,8 @@ def main() -> int:
     parser.add_argument("--game", choices=["pon", "lon", "all"], default="all")
     parser.add_argument("--jp-jar", type=Path, help="Override JP .jar path (when --game pon or lon)")
     parser.add_argument("--jp-sp", type=Path, help="Override JP .sp path (when --game pon or lon)")
+    parser.add_argument("--v11-jp-jar", type=Path, help="Optional TREZ v1.1 JP .jar path for delta strings")
+    parser.add_argument("--v11-jp-sp", type=Path, help="Optional TREZ v1.1 JP .sp path for delta strings")
     parser.add_argument("--en-jar", type=Path, help="Optional EN .jar path")
     parser.add_argument("--en-sp", type=Path, help="Optional EN .sp path")
     parser.add_argument("-o", "--out-dir", type=Path, default=Path("assets/translations"))
@@ -732,8 +919,13 @@ def main() -> int:
             print(f"[apply-patch] {g}: updated {target_json} from {patch_in} (applied={applied}, skipped={skipped})")
         return 0
 
-    if args.game == "all" and (args.jp_jar or args.jp_sp or args.en_jar or args.en_sp):
+    if args.game == "all" and (args.jp_jar or args.jp_sp or args.v11_jp_jar or args.v11_jp_sp or args.en_jar or args.en_sp):
         parser.error("Path overrides require --game pon or --game lon")
+
+    v11_defaults = {
+        "pon": (Path("assets/PoN_jp_v11/bin/PoN.jar"), Path("assets/PoN_jp_v11/sp/PoN.sp")),
+        "lon": (Path("assets/LoN_jp_v11/bin/LoN.jar"), Path("assets/LoN_jp_v11/sp/LoN.sp")),
+    }
 
     defaults = {
         "pon": (
@@ -766,6 +958,21 @@ def main() -> int:
         )
 
         doc = extract_game_json(g, jp_jar, jp_sp, en_jar, en_sp)
+        v11_j_def, v11_s_def = v11_defaults[g]
+        explicit_v11 = bool(args.v11_jp_jar or args.v11_jp_sp)
+        v11_jar = args.v11_jp_jar or (v11_j_def if v11_j_def.is_file() else None)
+        v11_sp = args.v11_jp_sp or (v11_s_def if v11_s_def.is_file() else None)
+        if explicit_v11:
+            if not v11_jar or not v11_jar.is_file():
+                raise FileNotFoundError(f"v1.1 JP JAR not found: {v11_jar or v11_j_def}")
+            if not v11_sp or not v11_sp.is_file():
+                raise FileNotFoundError(f"v1.1 JP SP not found: {v11_sp or v11_s_def}")
+        if v11_jar and v11_sp and v11_jar.is_file() and v11_sp.is_file():
+            extra_cls, extra_recs = extract_v11_additions(g, doc, v11_jar, v11_sp)
+            if extra_cls:
+                doc["class_strings"].extend(extra_cls)
+            if extra_recs:
+                doc["extra_records"] = extra_recs
         out_path = args.out_dir / f"{g}_zh.json"
         merged = 0 if args.no_merge else merge_existing_translations(doc, out_path)
         patch_applied = 0

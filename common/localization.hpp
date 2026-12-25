@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -355,6 +356,9 @@ public:
         translated_count_ = 0;
         class_map_.clear();
         stream_overlays_.clear();
+        fixed_record_tables_.clear();
+        crlf_record_map_.clear();
+        stream_overlay_misses_.clear();
         loaded_path_.clear();
         lang_mode_ = LangMode::Orig;
     }
@@ -367,6 +371,9 @@ public:
             translated_count_ = 0;
             class_map_.clear();
             stream_overlays_.clear();
+            fixed_record_tables_.clear();
+            crlf_record_map_.clear();
+            stream_overlay_misses_.clear();
             loaded_path_.clear();
             return false;
         }
@@ -377,6 +384,9 @@ public:
             translated_count_ = 0;
             class_map_.clear();
             stream_overlays_.clear();
+            fixed_record_tables_.clear();
+            crlf_record_map_.clear();
+            stream_overlay_misses_.clear();
             loaded_path_.clear();
             return false;
         }
@@ -384,6 +394,9 @@ public:
         // Preserve ext_cp_to_pair_ / ext_pair_to_cp_ across hot-reloads so existing heap byte[] stay valid.
         class_map_.clear();
         stream_overlays_.clear();
+        fixed_record_tables_.clear();
+        crlf_record_map_.clear();
+        stream_overlay_misses_.clear();
         translated_count_ = 0;
         loaded_path_ = path;
 
@@ -409,6 +422,24 @@ public:
             }
         }
 
+        if (const JsonValue* extra_arr = root.get("extra_records");
+            extra_arr && extra_arr->type == JsonValue::Type::Array) {
+            for (const auto& rec : extra_arr->arr_val) {
+                if (rec.type != JsonValue::Type::Object) continue;
+                register_extra_record(rec);
+            }
+        }
+
+        // Order fixed-record fallback tables largest record size first (e.g. 90B before 30B/16B)
+        // so 3-line dialogue streams never get mis-split as 1-line tables.
+        std::sort(fixed_record_tables_.begin(), fixed_record_tables_.end(),
+                  [](const FixedRecordTable& a, const FixedRecordTable& b) {
+                      const size_t sa = a.line_bytes * a.lpr;
+                      const size_t sb = b.line_bytes * b.lpr;
+                      if (sa != sb) return sa > sb;
+                      return a.line_bytes > b.line_bytes;
+                  });
+
         pack_loaded_ = true;
         return true;
     }
@@ -421,6 +452,26 @@ public:
     const std::vector<uint8_t>* find_stream_overlay(uint64_t hash) const {
         auto it = stream_overlays_.find(hash);
         return (it != stream_overlays_.end()) ? &it->second : nullptr;
+    }
+
+    // Resolve stream overlay by exact whole-stream FNV-1a hash first, then fall back to
+    // record-level CP932 synthesis for modified JP ROM revisions (e.g. TREZ v1.1 JP).
+    const std::vector<uint8_t>* resolve_stream_overlay(const uint8_t* data, size_t len) {
+        if (!data || len == 0) return nullptr;
+        uint64_t h = fnv1a_64(data, len);
+        auto it = stream_overlays_.find(h);
+        if (it != stream_overlays_.end()) return &it->second;
+        if (stream_overlay_misses_.count(h) != 0) return nullptr;
+
+        std::vector<uint8_t> synthesized;
+        if (try_synthesize_fixed_stream_overlay(data, len, synthesized) ||
+            try_synthesize_crlf_stream_overlay(data, len, synthesized)) {
+            auto [ins_it, inserted] = stream_overlays_.emplace(h, std::move(synthesized));
+            (void)inserted;
+            return &ins_it->second;
+        }
+        stream_overlay_misses_.insert(h);
+        return nullptr;
     }
 
     std::vector<uint8_t> encode_text_to_bytes(const std::string& utf8, size_t max_bytes = SIZE_MAX, bool* truncated = nullptr) {
@@ -508,8 +559,18 @@ private:
     std::string loaded_path_;
     size_t translated_count_ = 0;
 
+    struct FixedRecordTable {
+        size_t line_bytes = 30;
+        size_t lpr = 1;
+        std::unordered_map<std::string, std::vector<std::string>> records;
+        std::vector<std::unordered_map<std::string, std::vector<std::string>>> stream_tables;
+    };
+
     std::unordered_map<std::string, std::string> class_map_;
     std::unordered_map<uint64_t, std::vector<uint8_t>> stream_overlays_;
+    std::vector<FixedRecordTable> fixed_record_tables_;
+    std::unordered_map<std::string, std::string> crlf_record_map_;
+    std::unordered_set<uint64_t> stream_overlay_misses_;
 
     std::unordered_map<uint32_t, uint32_t> cp932_cache_;
     std::unordered_map<uint32_t, uint16_t> ext_cp_to_pair_;
@@ -539,6 +600,255 @@ private:
             }
         }
         return false;
+    }
+
+    static std::string normalize_record_key(const std::vector<std::string>& lines) {
+        std::string key;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i > 0) key.push_back('\n');
+            for (char ch : lines[i]) {
+                if (static_cast<uint8_t>(ch) >= 0x20u) {
+                    key.push_back(ch);
+                }
+            }
+        }
+        return key;
+    }
+
+    static bool has_visible_text(const std::string& s) {
+        for (char ch : s) {
+            uint8_t c = static_cast<uint8_t>(ch);
+            if (c > 0x20u) return true;
+        }
+        return false;
+    }
+
+    static bool has_non_ascii(const std::string& s) {
+        for (char ch : s) {
+            if (static_cast<uint8_t>(ch) >= 0x80u) return true;
+        }
+        return false;
+    }
+
+    static bool slot_has_post_nul_nonzero(const uint8_t* slot, size_t line_bytes) {
+        size_t nul = 0;
+        while (nul < line_bytes && slot[nul] != 0) ++nul;
+        for (size_t i = nul + 1; i < line_bytes; ++i) {
+            if (slot[i] != 0) return true;
+        }
+        return false;
+    }
+
+    FixedRecordTable& get_or_create_fixed_table(size_t line_bytes, size_t lpr) {
+        for (auto& tbl : fixed_record_tables_) {
+            if (tbl.line_bytes == line_bytes && tbl.lpr == lpr) return tbl;
+        }
+        fixed_record_tables_.push_back(FixedRecordTable{line_bytes, lpr, {}, {}});
+        return fixed_record_tables_.back();
+    }
+
+    static std::vector<std::string> extract_lines_from_json(const JsonValue* v, size_t lpr) {
+        std::vector<std::string> out;
+        if (!v) return out;
+        if (lpr == 1) {
+            if (v->type == JsonValue::Type::String) {
+                out.push_back(v->str_val);
+            } else if (v->type == JsonValue::Type::Array && !v->arr_val.empty() &&
+                       v->arr_val[0].type == JsonValue::Type::String) {
+                out.push_back(v->arr_val[0].str_val);
+            } else {
+                out.emplace_back();
+            }
+            return out;
+        }
+        out.resize(lpr);
+        if (v->type == JsonValue::Type::Array) {
+            for (size_t i = 0; i < lpr && i < v->arr_val.size(); ++i) {
+                if (v->arr_val[i].type == JsonValue::Type::String) {
+                    out[i] = v->arr_val[i].str_val;
+                }
+            }
+        } else if (v->type == JsonValue::Type::String) {
+            out[0] = v->str_val;
+        }
+        return out;
+    }
+
+    void register_extra_record(const JsonValue& rec) {
+        const JsonValue* jv = rec.get("jp");
+        const JsonValue* zv = rec.get("zh");
+        if (!jv || !zv || !entry_has_zh(*zv)) return;
+        size_t line_bytes = static_cast<size_t>(std::max<int64_t>(1, rec.get_int("line_bytes", 30)));
+        size_t lpr = static_cast<size_t>(std::max<int64_t>(1, rec.get_int("lines_per_record", 3)));
+        auto jp_lines = extract_lines_from_json(jv, lpr);
+        auto zh_lines = extract_lines_from_json(zv, lpr);
+        std::string key = normalize_record_key(jp_lines);
+        if (!has_visible_text(key)) return;
+
+        // Pre-encode at load time so extended codepoint slot assignment is deterministic.
+        for (const auto& zline : zh_lines) {
+            (void)encode_text_to_bytes(zline, line_bytes);
+        }
+        auto& tbl = get_or_create_fixed_table(line_bytes, lpr);
+        tbl.records[std::move(key)] = std::move(zh_lines);
+        ++translated_count_;
+    }
+
+    bool try_synthesize_fixed_stream_overlay(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
+        if (!data || len == 0 || fixed_record_tables_.empty()) return false;
+        for (const auto& tbl : fixed_record_tables_) {
+            if (tbl.records.empty()) continue;
+            const size_t rec_bytes = tbl.line_bytes * tbl.lpr;
+            if (rec_bytes == 0 || len < rec_bytes || (len % rec_bytes) != 0) continue;
+            const size_t num_recs = len / rec_bytes;
+            if (num_recs < 2) continue;
+
+            size_t total_slots = num_recs * tbl.lpr;
+            size_t dirty_post_nul_slots = 0;
+            size_t nonempty_recs = 0;
+            size_t matched_recs = 0;
+            size_t matched_non_ascii_recs = 0;
+            std::vector<std::string> rec_keys(num_recs);
+            std::vector<uint8_t> rec_matched(num_recs, 0);
+            std::vector<std::string> jp_lines(tbl.lpr);
+
+            for (size_t r = 0; r < num_recs; ++r) {
+                const uint8_t* rec_ptr = data + r * rec_bytes;
+                for (size_t l = 0; l < tbl.lpr; ++l) {
+                    const uint8_t* slot_ptr = rec_ptr + l * tbl.line_bytes;
+                    if (slot_has_post_nul_nonzero(slot_ptr, tbl.line_bytes)) {
+                        ++dirty_post_nul_slots;
+                    }
+                    jp_lines[l] = rmexe::cp932::decode_to_utf8(slot_ptr, tbl.line_bytes);
+                }
+                std::string key = normalize_record_key(jp_lines);
+                if (!has_visible_text(key)) continue;
+                ++nonempty_recs;
+                auto it = tbl.records.find(key);
+                if (it != tbl.records.end()) {
+                    ++matched_recs;
+                    if (has_non_ascii(key)) ++matched_non_ascii_recs;
+                    rec_matched[r] = 1;
+                    rec_keys[r] = std::move(key);
+                }
+            }
+
+            if (nonempty_recs == 0 || matched_recs < 2 || matched_non_ascii_recs == 0) continue;
+            if (matched_recs * 4 < nonempty_recs) continue;
+            if (matched_recs < 3 && matched_recs * 2 < nonempty_recs) continue;
+            // Reject binary payloads whose slots contain arbitrary non-NUL bytes after a NUL terminator.
+            if (num_recs < 8 && dirty_post_nul_slots > 0) continue;
+            if (dirty_post_nul_slots * 10 > total_slots) continue;
+
+            // Pick the best-matching source stream to preserve scene/context-specific translations
+            // when identical Japanese lines have different translations in different chapters.
+            const std::unordered_map<std::string, std::vector<std::string>>* best_stream = nullptr;
+            size_t best_overlap = 0;
+            for (const auto& st_map : tbl.stream_tables) {
+                if (st_map.empty()) continue;
+                size_t overlap = 0;
+                for (size_t r = 0; r < num_recs; ++r) {
+                    if (rec_matched[r] && st_map.find(rec_keys[r]) != st_map.end()) {
+                        ++overlap;
+                    }
+                }
+                if (overlap > best_overlap) {
+                    best_overlap = overlap;
+                    best_stream = &st_map;
+                }
+            }
+
+            out.assign(data, data + len);
+            for (size_t r = 0; r < num_recs; ++r) {
+                if (!rec_matched[r]) continue;
+                const std::vector<std::string>* zh_lines_ptr = nullptr;
+                if (best_stream) {
+                    auto sit = best_stream->find(rec_keys[r]);
+                    if (sit != best_stream->end()) zh_lines_ptr = &sit->second;
+                }
+                if (!zh_lines_ptr) {
+                    auto git = tbl.records.find(rec_keys[r]);
+                    if (git != tbl.records.end()) zh_lines_ptr = &git->second;
+                }
+                if (!zh_lines_ptr) continue;
+
+                size_t rec_off = r * rec_bytes;
+                std::memset(out.data() + rec_off, 0, rec_bytes);
+                const auto& zh_lines = *zh_lines_ptr;
+                for (size_t l = 0; l < tbl.lpr && l < zh_lines.size(); ++l) {
+                    auto enc = encode_text_to_bytes(zh_lines[l], tbl.line_bytes);
+                    if (!enc.empty()) {
+                        std::memcpy(out.data() + rec_off + l * tbl.line_bytes, enc.data(), enc.size());
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool try_synthesize_crlf_stream_overlay(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
+        if (!data || len < 4 || crlf_record_map_.empty()) return false;
+        if (std::memchr(data, 0, len) != nullptr) return false;
+        bool has_crlf = false;
+        for (size_t i = 0; i + 1 < len; ++i) {
+            if (data[i] == '\r' && data[i + 1] == '\n') {
+                has_crlf = true;
+                break;
+            }
+        }
+        if (!has_crlf) return false;
+
+        std::vector<std::pair<size_t, size_t>> slices;
+        size_t pos = 0;
+        bool trailing_crlf = false;
+        while (pos < len) {
+            size_t nl = pos;
+            while (nl + 1 < len && !(data[nl] == '\r' && data[nl + 1] == '\n')) ++nl;
+            if (nl + 1 < len && data[nl] == '\r' && data[nl + 1] == '\n') {
+                slices.emplace_back(pos, nl - pos);
+                pos = nl + 2;
+                if (pos == len) trailing_crlf = true;
+            } else {
+                slices.emplace_back(pos, len - pos);
+                pos = len;
+            }
+        }
+
+        size_t nonempty = 0;
+        size_t matched = 0;
+        std::vector<const std::string*> mapped(slices.size(), nullptr);
+        for (size_t i = 0; i < slices.size(); ++i) {
+            if (slices[i].second == 0) continue;
+            std::string jp = rmexe::cp932::decode_to_utf8(data + slices[i].first, slices[i].second);
+            std::string key = normalize_record_key({jp});
+            if (!has_visible_text(key)) continue;
+            ++nonempty;
+            auto it = crlf_record_map_.find(key);
+            if (it != crlf_record_map_.end()) {
+                ++matched;
+                mapped[i] = &it->second;
+            }
+        }
+
+        if (nonempty == 0 || matched == 0) return false;
+        if (matched * 2 < nonempty || (matched < 3 && matched < nonempty)) return false;
+
+        out.clear();
+        out.reserve(len);
+        for (size_t i = 0; i < slices.size(); ++i) {
+            if (mapped[i]) {
+                auto enc = encode_text_to_bytes(*mapped[i]);
+                out.insert(out.end(), enc.begin(), enc.end());
+            } else if (slices[i].second > 0) {
+                out.insert(out.end(), data + slices[i].first, data + slices[i].first + slices[i].second);
+            }
+            if (i + 1 < slices.size() || trailing_crlf) {
+                out.push_back('\r');
+                out.push_back('\n');
+            }
+        }
+        return true;
     }
 
     void compile_stream_overlay(const JsonValue& st) {
@@ -581,6 +891,8 @@ private:
             size_t buf_len = std::max(orig_len, total_lines * line_bytes);
             compiled.assign(buf_len, 0);
 
+            auto& rec_tbl = get_or_create_fixed_table(line_bytes, lpr);
+            std::unordered_map<std::string, std::vector<std::string>> stream_rec_map;
             size_t line_slot = 0;
             for (const auto& e : entries_val->arr_val) {
                 if (e.type != JsonValue::Type::Object) continue;
@@ -589,9 +901,17 @@ private:
                 bool use_zh = (zv && entry_has_zh(*zv));
 
                 if (lpr == 1) {
+                    std::string jp_str = (jv && jv->type == JsonValue::Type::String) ? jv->str_val : "";
                     std::string line_str = use_zh
                         ? ((zv->type == JsonValue::Type::String) ? zv->str_val : "")
-                        : ((jv && jv->type == JsonValue::Type::String) ? jv->str_val : "");
+                        : jp_str;
+                    if (use_zh) {
+                        std::string key = normalize_record_key({jp_str});
+                        if (has_visible_text(key)) {
+                            stream_rec_map.try_emplace(key, std::vector<std::string>{line_str});
+                            rec_tbl.records.try_emplace(std::move(key), std::vector<std::string>{line_str});
+                        }
+                    }
                     auto enc = encode_text_to_bytes(line_str, line_bytes);
                     if (!enc.empty() && line_slot * line_bytes + enc.size() <= compiled.size()) {
                         std::memcpy(compiled.data() + line_slot * line_bytes, enc.data(), enc.size());
@@ -601,18 +921,30 @@ private:
                     size_t rec_lines = (jv && jv->type == JsonValue::Type::Array && !jv->arr_val.empty())
                         ? jv->arr_val.size()
                         : lpr;
+                    std::vector<std::string> jp_rec;
+                    std::vector<std::string> zh_rec;
+                    if (use_zh && rec_lines == lpr) {
+                        jp_rec.resize(lpr);
+                        zh_rec.resize(lpr);
+                    }
                     for (size_t l = 0; l < rec_lines; ++l) {
+                        std::string jp_line;
+                        if (jv && jv->type == JsonValue::Type::Array && l < jv->arr_val.size() &&
+                            jv->arr_val[l].type == JsonValue::Type::String) {
+                            jp_line = jv->arr_val[l].str_val;
+                        }
                         std::string line_str;
                         if (use_zh) {
                             if (zv->type == JsonValue::Type::Array && l < zv->arr_val.size() &&
                                 zv->arr_val[l].type == JsonValue::Type::String) {
                                 line_str = zv->arr_val[l].str_val;
                             }
-                        } else {
-                            if (jv && jv->type == JsonValue::Type::Array && l < jv->arr_val.size() &&
-                                jv->arr_val[l].type == JsonValue::Type::String) {
-                                line_str = jv->arr_val[l].str_val;
+                            if (rec_lines == lpr) {
+                                jp_rec[l] = jp_line;
+                                zh_rec[l] = line_str;
                             }
+                        } else {
+                            line_str = jp_line;
                         }
                         auto enc = encode_text_to_bytes(line_str, line_bytes);
                         if (!enc.empty() && line_slot * line_bytes + enc.size() <= compiled.size()) {
@@ -620,15 +952,32 @@ private:
                         }
                         ++line_slot;
                     }
+                    if (use_zh && rec_lines == lpr) {
+                        std::string key = normalize_record_key(jp_rec);
+                        if (has_visible_text(key)) {
+                            stream_rec_map.try_emplace(key, zh_rec);
+                            rec_tbl.records.try_emplace(std::move(key), std::move(zh_rec));
+                        }
+                    }
                 }
+            }
+            if (!stream_rec_map.empty()) {
+                rec_tbl.stream_tables.push_back(std::move(stream_rec_map));
             }
         } else if (fmt == "crlf") {
             bool trailing_crlf = st.get_bool("trailing_crlf", false);
             for (size_t i = 0; i < entries_val->arr_val.size(); ++i) {
                 const auto& e = entries_val->arr_val[i];
                 if (e.type != JsonValue::Type::Object) continue;
-                std::string txt = e.get_str("zh");
-                if (txt.empty()) txt = e.get_str("jp");
+                std::string jp = e.get_str("jp");
+                std::string zh = e.get_str("zh");
+                if (!zh.empty() && !jp.empty()) {
+                    std::string key = normalize_record_key({jp});
+                    if (has_visible_text(key)) {
+                        crlf_record_map_.try_emplace(std::move(key), zh);
+                    }
+                }
+                std::string txt = zh.empty() ? jp : zh;
                 auto enc = encode_text_to_bytes(txt);
                 compiled.insert(compiled.end(), enc.begin(), enc.end());
                 if (i + 1 < entries_val->arr_val.size() || trailing_crlf) {

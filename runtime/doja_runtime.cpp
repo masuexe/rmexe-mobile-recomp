@@ -10483,8 +10483,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
             }
             if (g_loc.is_enabled() && st_obj.stream->buffer.size() >= 4 &&
                 std::memcmp(st_obj.stream->buffer.data(), "PK\x03\x04", 4) != 0) {
-                uint64_t h = loc::fnv1a_64(st_obj.stream->buffer.data(), st_obj.stream->buffer.size());
-                if (const auto* ov = g_loc.find_stream_overlay(h)) {
+                if (const auto* ov = g_loc.resolve_stream_overlay(
+                        st_obj.stream->buffer.data(), st_obj.stream->buffer.size())) {
                     st_obj.stream->buffer = *ov;
                 }
             }
@@ -10550,8 +10550,8 @@ Slot DojaRuntime::invoke_external(const char* cls, const char* name, const char*
                 );
             }
             if (g_loc.is_enabled() && !st_obj.stream->buffer.empty()) {
-                uint64_t h = loc::fnv1a_64(st_obj.stream->buffer.data(), st_obj.stream->buffer.size());
-                if (const auto* ov = g_loc.find_stream_overlay(h)) {
+                if (const auto* ov = g_loc.resolve_stream_overlay(
+                        st_obj.stream->buffer.data(), st_obj.stream->buffer.size())) {
                     st_obj.stream->buffer = *ov;
                 }
             }
