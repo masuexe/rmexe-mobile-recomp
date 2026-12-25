@@ -84,6 +84,9 @@ struct ImageData {
     std::vector<uint8_t> indices;     // For PalettedImage (8-bit indexed)
     std::vector<uint32_t> argb;       // For mutable offscreen Image (240x240)
     std::vector<uint8_t> raw_gif;     // Original GIF bytes for lazy/palette re-decode
+    uint64_t source_gif_hash = 0;     // FNV-1a 64-bit hash of original GIF bytes (for runtime i18n image overlays)
+    std::vector<uint8_t> zh_indices;  // Lazily-built copy of indices with localized erase rects applied
+    uint64_t zh_indices_gen = 0;      // Matches LocalizationManager overlay generation
     std::vector<uint32_t> pix_text;   // Lazy-allocated premultiplied text layer (width * height)
     std::vector<uint32_t> hd_text;    // Lazy-allocated HD premultiplied text layer ((width*hd_scale) * (height*hd_scale))
 };

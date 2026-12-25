@@ -509,6 +509,53 @@ def extract_v11_additions(
     return extra_cls, extra_records
 
 
+def merge_image_overlays(
+    base_list: list[dict[str, Any]] | None,
+    incoming_list: list[dict[str, Any]] | None,
+    overwrite: bool = True,
+) -> list[dict[str, Any]]:
+    import copy
+
+    result: list[dict[str, Any]] = copy.deepcopy(base_list) if isinstance(base_list, list) else []
+    by_hash: dict[str, dict[str, Any]] = {}
+    for ov in result:
+        if isinstance(ov, dict) and ov.get("gif_fnv1a"):
+            by_hash[str(ov["gif_fnv1a"]).lower()] = ov
+
+    for inc in (incoming_list if isinstance(incoming_list, list) else []):
+        if not isinstance(inc, dict) or not inc.get("gif_fnv1a"):
+            continue
+        key = str(inc["gif_fnv1a"]).lower()
+        if key not in by_hash:
+            cloned = copy.deepcopy(inc)
+            result.append(cloned)
+            by_hash[key] = cloned
+            continue
+        dst_ov = by_hash[key]
+        if overwrite:
+            for meta_k in ("id", "width", "height"):
+                if meta_k in inc:
+                    dst_ov[meta_k] = inc[meta_k]
+        dst_regs = dst_ov.setdefault("regions", [])
+        reg_by_name: dict[str, int] = {
+            str(r.get("name", "")): idx
+            for idx, r in enumerate(dst_regs)
+            if isinstance(r, dict) and r.get("name")
+        }
+        for reg in inc.get("regions", []):
+            if not isinstance(reg, dict):
+                continue
+            rname = str(reg.get("name", ""))
+            if rname and rname in reg_by_name:
+                if overwrite:
+                    dst_regs[reg_by_name[rname]] = copy.deepcopy(reg)
+            else:
+                dst_regs.append(copy.deepcopy(reg))
+                if rname:
+                    reg_by_name[rname] = len(dst_regs) - 1
+    return result
+
+
 def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
     doc = json.loads(source_json.read_text(encoding="utf-8"))
     cls_out: dict[str, dict[str, Any]] = {}
@@ -551,8 +598,9 @@ def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
             }
             rec_count += 1
 
-    # Preserve existing tracked v11:* patch entries when re-exporting from a vanilla-only JSON
+    # Preserve existing tracked v11:* patch entries & image_overlays when re-exporting from a vanilla-only JSON
     # (e.g. clean checkout without v1.1 ROMs) so --export-patch never silently drops v1.1 translations.
+    image_overlays_out = doc.get("image_overlays")
     if patch_out.is_file():
         try:
             old_patch = json.loads(patch_out.read_text(encoding="utf-8"))
@@ -566,6 +614,10 @@ def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
                 if rid not in extra_out:
                     extra_out[rid] = item
                     rec_count += 1
+            if old_patch.get("image_overlays"):
+                image_overlays_out = merge_image_overlays(
+                    old_patch["image_overlays"], image_overlays_out, overwrite=True
+                )
 
     patch_doc = {
         "schema_version": 1,
@@ -576,6 +628,8 @@ def export_zh_patch(source_json: Path, patch_out: Path) -> tuple[int, int]:
     }
     if extra_out:
         patch_doc["extra_records"] = extra_out
+    if image_overlays_out:
+        patch_doc["image_overlays"] = image_overlays_out
     patch_out.parent.mkdir(parents=True, exist_ok=True)
     patch_out.write_text(json.dumps(patch_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return len(cls_out), rec_count
@@ -661,6 +715,11 @@ def apply_zh_patch(doc: dict[str, Any], patch_path: Path, overwrite: bool = True
             rec["zh"] = extra_by_hash[jhash]
             applied += 1
 
+    if patch.get("image_overlays"):
+        doc["image_overlays"] = merge_image_overlays(
+            doc.get("image_overlays"), patch["image_overlays"], overwrite=overwrite
+        )
+
     return applied, skipped
 
 
@@ -743,6 +802,11 @@ def merge_existing_translations(new_doc: dict[str, Any], old_path: Path) -> int:
                 if k in old_extra_by_key:
                     r["zh"] = old_extra_by_key[k]
                     merged_count += 1
+
+    if old_doc.get("image_overlays"):
+        new_doc["image_overlays"] = merge_image_overlays(
+            new_doc.get("image_overlays"), old_doc["image_overlays"], overwrite=True
+        )
 
     return merged_count
 

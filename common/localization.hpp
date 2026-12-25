@@ -110,6 +110,11 @@ struct JsonValue {
         return (v && v->type == Type::Number) ? static_cast<int64_t>(v->num_val) : def;
     }
 
+    double get_double(const std::string& key, double def = 0.0) const {
+        const JsonValue* v = get(key);
+        return (v && v->type == Type::Number) ? v->num_val : def;
+    }
+
     bool get_bool(const std::string& key, bool def = false) const {
         const JsonValue* v = get(key);
         return (v && v->type == Type::Bool) ? v->bool_val : def;
@@ -326,6 +331,66 @@ enum class LangMode : int {
     Orig = 2
 };
 
+struct ImageTextRegion {
+    std::string name;
+    int erase_x = 0;
+    int erase_y = 0;
+    int erase_w = 0;
+    int erase_h = 0;
+    int fill_index = -1;       // 0..255 palette index to fill erase rect; <0 disables erase
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    std::string text;          // Localized UTF-8 text (supports '\n' for multi-line)
+    double font_px = 9.0;      // Target logical pixel height (scaled by hd_scale in HD mode)
+    int fg_index = -1;         // Live palette index for foreground text color (<0 uses fg_rgb)
+    uint32_t fg_rgb = 0xFFFFFFu;
+    int outline_index = -1;    // Live palette index for outline stroke (<0 uses outline_rgb if enabled)
+    uint32_t outline_rgb = 0x000000u;
+    bool has_outline_rgb = false;
+    int outline_px = 0;        // 0 = disabled, 1 = 1 logical px outline
+    int shadow_index = -1;     // Live palette index for drop shadow (<0 uses shadow_rgb if enabled)
+    uint32_t shadow_rgb = 0x000000u;
+    bool has_shadow_rgb = false;
+    int shadow_dx = 1;
+    int shadow_dy = 1;
+    int line_gap = 0;          // Extra logical pixels between lines
+};
+
+struct ImageOverlay {
+    std::string id;
+    uint64_t gif_hash = 0;
+    int width = 0;
+    int height = 0;
+    std::vector<ImageTextRegion> regions;
+};
+
+inline void apply_image_erase_rects(const ImageOverlay& ov, int img_w, int img_h,
+                                    const std::vector<uint8_t>& src_indices,
+                                    std::vector<uint8_t>& out_indices,
+                                    const std::vector<uint8_t>* enabled_regions = nullptr) {
+    out_indices = src_indices;
+    if (img_w <= 0 || img_h <= 0) return;
+    const size_t expected = static_cast<size_t>(img_w) * static_cast<size_t>(img_h);
+    if (out_indices.size() < expected) return;
+    for (size_t ri = 0; ri < ov.regions.size(); ++ri) {
+        if (enabled_regions && ri < enabled_regions->size() && (*enabled_regions)[ri] == 0) continue;
+        const auto& reg = ov.regions[ri];
+        if (reg.fill_index < 0 || reg.fill_index > 255) continue;
+        if (reg.erase_w <= 0 || reg.erase_h <= 0) continue;
+        const int x0 = std::max(0, reg.erase_x);
+        const int y0 = std::max(0, reg.erase_y);
+        const int x1 = std::min(img_w, reg.erase_x + reg.erase_w);
+        const int y1 = std::min(img_h, reg.erase_y + reg.erase_h);
+        const uint8_t fill = static_cast<uint8_t>(reg.fill_index);
+        for (int y = y0; y < y1; ++y) {
+            std::fill_n(out_indices.data() + static_cast<size_t>(y) * static_cast<size_t>(img_w) + x0,
+                        x1 - x0, fill);
+        }
+    }
+}
+
 class LocalizationManager {
 public:
     void set_lang_mode(LangMode mode) { lang_mode_ = mode; }
@@ -333,6 +398,15 @@ public:
 
     bool has_loaded_pack() const { return pack_loaded_; }
     size_t translated_count() const { return translated_count_; }
+    size_t image_overlay_count() const { return image_overlays_.size(); }
+    size_t image_overlay_region_count() const {
+        size_t n = 0;
+        for (const auto& kv : image_overlays_) n += kv.second.regions.size();
+        return n;
+    }
+    bool has_any_translations() const { return translated_count_ > 0 || !image_overlays_.empty(); }
+    size_t total_translated_count() const { return translated_count_ + image_overlay_region_count(); }
+    uint64_t overlay_generation() const { return overlay_gen_; }
     const std::string& loaded_path() const { return loaded_path_; }
     const std::string& configured_path() const { return configured_path_; }
 
@@ -342,8 +416,7 @@ public:
 
     bool is_enabled() const {
         if (lang_mode_ == LangMode::Orig) return false;
-        if (lang_mode_ == LangMode::Zh) return pack_loaded_ && translated_count_ > 0;
-        return pack_loaded_ && translated_count_ > 0;
+        return pack_loaded_ && has_any_translations();
     }
 
     bool reload() {
@@ -359,6 +432,8 @@ public:
         fixed_record_tables_.clear();
         crlf_record_map_.clear();
         stream_overlay_misses_.clear();
+        image_overlays_.clear();
+        ++overlay_gen_;
         loaded_path_.clear();
         lang_mode_ = LangMode::Orig;
     }
@@ -374,6 +449,8 @@ public:
             fixed_record_tables_.clear();
             crlf_record_map_.clear();
             stream_overlay_misses_.clear();
+            image_overlays_.clear();
+            ++overlay_gen_;
             loaded_path_.clear();
             return false;
         }
@@ -387,6 +464,8 @@ public:
             fixed_record_tables_.clear();
             crlf_record_map_.clear();
             stream_overlay_misses_.clear();
+            image_overlays_.clear();
+            ++overlay_gen_;
             loaded_path_.clear();
             return false;
         }
@@ -397,6 +476,8 @@ public:
         fixed_record_tables_.clear();
         crlf_record_map_.clear();
         stream_overlay_misses_.clear();
+        image_overlays_.clear();
+        ++overlay_gen_;
         translated_count_ = 0;
         loaded_path_ = path;
 
@@ -430,6 +511,14 @@ public:
             }
         }
 
+        if (const JsonValue* img_arr = root.get("image_overlays");
+            img_arr && img_arr->type == JsonValue::Type::Array) {
+            for (const auto& item : img_arr->arr_val) {
+                if (item.type != JsonValue::Type::Object) continue;
+                register_image_overlay(item);
+            }
+        }
+
         // Order fixed-record fallback tables largest record size first (e.g. 90B before 30B/16B)
         // so 3-line dialogue streams never get mis-split as 1-line tables.
         std::sort(fixed_record_tables_.begin(), fixed_record_tables_.end(),
@@ -452,6 +541,11 @@ public:
     const std::vector<uint8_t>* find_stream_overlay(uint64_t hash) const {
         auto it = stream_overlays_.find(hash);
         return (it != stream_overlays_.end()) ? &it->second : nullptr;
+    }
+
+    const ImageOverlay* find_image_overlay(uint64_t gif_hash) const {
+        auto it = image_overlays_.find(gif_hash);
+        return (it != image_overlays_.end()) ? &it->second : nullptr;
     }
 
     // Resolve stream overlay by exact whole-stream FNV-1a hash first, then fall back to
@@ -571,6 +665,8 @@ private:
     std::vector<FixedRecordTable> fixed_record_tables_;
     std::unordered_map<std::string, std::string> crlf_record_map_;
     std::unordered_set<uint64_t> stream_overlay_misses_;
+    std::unordered_map<uint64_t, ImageOverlay> image_overlays_;
+    uint64_t overlay_gen_ = 1;
 
     std::unordered_map<uint32_t, uint32_t> cp932_cache_;
     std::unordered_map<uint32_t, uint16_t> ext_cp_to_pair_;
@@ -588,6 +684,67 @@ private:
     static uint64_t parse_hex_u64(const std::string& s) {
         if (s.empty()) return 0;
         return static_cast<uint64_t>(std::strtoull(s.c_str(), nullptr, 16));
+    }
+
+    static bool parse_hex_rgb(const std::string& s, uint32_t& out) {
+        if (s.empty()) return false;
+        const char* p = s.c_str();
+        if (p[0] == '#') ++p;
+        else if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+        if (*p == '\0') return false;
+        char* endp = nullptr;
+        unsigned long v = std::strtoul(p, &endp, 16);
+        if (endp == p || *endp != '\0') return false;
+        out = static_cast<uint32_t>(v & 0xFFFFFFu);
+        return true;
+    }
+
+    void register_image_overlay(const JsonValue& item) {
+        uint64_t h = parse_hex_u64(item.get_str("gif_fnv1a"));
+        if (h == 0) return;
+        const JsonValue* regs = item.get("regions");
+        if (!regs || regs->type != JsonValue::Type::Array || regs->arr_val.empty()) return;
+
+        ImageOverlay ov{};
+        ov.id = item.get_str("id");
+        ov.gif_hash = h;
+        ov.width = static_cast<int>(item.get_int("width", 0));
+        ov.height = static_cast<int>(item.get_int("height", 0));
+
+        for (const auto& rv : regs->arr_val) {
+            if (rv.type != JsonValue::Type::Object) continue;
+            ImageTextRegion reg{};
+            reg.name = rv.get_str("name");
+            if (const JsonValue* er = rv.get("erase"); er && er->type == JsonValue::Type::Object) {
+                reg.erase_x = static_cast<int>(er->get_int("x", 0));
+                reg.erase_y = static_cast<int>(er->get_int("y", 0));
+                reg.erase_w = static_cast<int>(er->get_int("w", 0));
+                reg.erase_h = static_cast<int>(er->get_int("h", 0));
+                reg.fill_index = static_cast<int>(er->get_int("fill_index", -1));
+            }
+            reg.x = static_cast<int>(rv.get_int("x", reg.erase_x));
+            reg.y = static_cast<int>(rv.get_int("y", reg.erase_y));
+            reg.w = static_cast<int>(rv.get_int("w", reg.erase_w));
+            reg.h = static_cast<int>(rv.get_int("h", reg.erase_h));
+            reg.text = rv.get_str("text");
+            reg.font_px = rv.get_double("font_px", 9.0);
+            reg.fg_index = static_cast<int>(rv.get_int("fg_index", -1));
+            parse_hex_rgb(rv.get_str("fg_rgb"), reg.fg_rgb);
+            reg.outline_index = static_cast<int>(rv.get_int("outline_index", -1));
+            reg.has_outline_rgb = parse_hex_rgb(rv.get_str("outline_rgb"), reg.outline_rgb);
+            reg.outline_px = static_cast<int>(rv.get_int("outline_px", (reg.outline_index >= 0 || reg.has_outline_rgb) ? 1 : 0));
+            reg.shadow_index = static_cast<int>(rv.get_int("shadow_index", -1));
+            reg.has_shadow_rgb = parse_hex_rgb(rv.get_str("shadow_rgb"), reg.shadow_rgb);
+            reg.shadow_dx = static_cast<int>(rv.get_int("shadow_dx", 1));
+            reg.shadow_dy = static_cast<int>(rv.get_int("shadow_dy", 1));
+            reg.line_gap = static_cast<int>(rv.get_int("line_gap", 0));
+            if (reg.w > 0 && reg.h > 0 && (!reg.text.empty() || reg.fill_index >= 0)) {
+                ov.regions.push_back(std::move(reg));
+            }
+        }
+        if (!ov.regions.empty()) {
+            image_overlays_[h] = std::move(ov);
+        }
     }
 
     static bool entry_has_zh(const JsonValue& zh_val) {

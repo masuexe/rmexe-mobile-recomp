@@ -338,6 +338,8 @@ struct StbFontEngine {
     bool initialized = false;
     std::unordered_map<uint32_t, CachedGlyph> pixel_cache;
     std::unordered_map<uint64_t, CachedGlyph> hd_cache;
+    std::unordered_map<uint64_t, CachedGlyph> sized_cache;
+    uint64_t font_gen = 1;
 
     size_t selectable_font_count(bool hd) const {
         return hd ? selectable_hd_indices.size() : selectable_pixel_indices.size();
@@ -384,11 +386,15 @@ struct StbFontEngine {
                     if (active_hd_idx != idx) {
                         active_hd_idx = idx;
                         hd_cache.clear();
+                        sized_cache.clear();
+                        ++font_gen;
                     }
                 } else {
                     if (active_pixel_idx != idx) {
                         active_pixel_idx = idx;
                         pixel_cache.clear();
+                        sized_cache.clear();
+                        ++font_gen;
                     }
                 }
                 return true;
@@ -408,9 +414,13 @@ struct StbFontEngine {
         if (hd) {
             active_hd_idx = next_idx;
             hd_cache.clear();
+            sized_cache.clear();
+            ++font_gen;
         } else {
             active_pixel_idx = next_idx;
             pixel_cache.clear();
+            sized_cache.clear();
+            ++font_gen;
         }
         return faces[next_idx].file_name;
     }
@@ -799,6 +809,8 @@ struct StbFontEngine {
         active_hd_idx = 0;
         pixel_cache.clear();
         hd_cache.clear();
+        sized_cache.clear();
+        ++font_gen;
 
         std::vector<std::string> asset_dirs;
         if (!extra_asset_dir.empty()) {
@@ -1153,6 +1165,81 @@ struct StbFontEngine {
         hd_cache.emplace(key, std::move(cg));
         return nullptr;
     }
+
+    const CachedGlyph* get_sized_glyph(uint32_t cp, int target_px, bool prefer_hd_face) {
+        if (hd_faces.empty() && pixel_faces.empty()) return nullptr;
+        target_px = std::clamp(target_px, 6, 96);
+        uint64_t key = (static_cast<uint64_t>(prefer_hd_face ? 1u : 0u) << 40) |
+                       (static_cast<uint64_t>(target_px) << 32) |
+                       static_cast<uint64_t>(cp);
+        auto it = sized_cache.find(key);
+        if (it != sized_cache.end()) {
+            return it->second.valid ? &it->second : nullptr;
+        }
+
+        auto try_list = [&](const std::vector<FontFace>& faces, size_t active_idx, bool allow_last_ascii_fallback) -> const CachedGlyph* {
+            const size_t n = faces.size();
+            if (n == 0) return nullptr;
+            const size_t pref = (active_idx < n) ? active_idx : 0;
+            for (size_t step = 0; step < n; ++step) {
+                size_t i = (step == 0) ? pref : ((step <= pref) ? (step - 1) : step);
+                const auto& face = faces[i];
+                int gidx = stbtt_FindGlyphIndex(&face.info, static_cast<int>(cp));
+                if (gidx == 0 && !(allow_last_ascii_fallback && cp <= 0x7Fu && step + 1 == n)) {
+                    continue;
+                }
+                float scale = stbtt_ScaleForPixelHeight(&face.info, static_cast<float>(target_px));
+                if (scale <= 0.0f) continue;
+
+                int adv_raw = 0, lsb_raw = 0;
+                stbtt_GetCodepointHMetrics(&face.info, static_cast<int>(cp), &adv_raw, &lsb_raw);
+                int adv_px = static_cast<int>(std::lround(adv_raw * scale));
+                if (adv_px <= 0) {
+                    adv_px = std::max(1, (cp < 0x80u) ? (target_px / 2) : target_px);
+                }
+
+                CachedGlyph cg{};
+                cg.adv_x = adv_px;
+                cg.is_bitmap = false;
+                cg.valid = true;
+
+                int w = 0, h = 0, xoff = 0, yoff = 0;
+                unsigned char* raw_bmp = stbtt_GetCodepointBitmap(&face.info, scale, scale, static_cast<int>(cp), &w, &h, &xoff, &yoff);
+                if (raw_bmp && w > 0 && h > 0 && w < 256 && h < 256) {
+                    cg.width = w;
+                    cg.rows = h;
+                    cg.xoff = xoff;
+                    cg.yoff = yoff;
+                    cg.bmp.resize(static_cast<size_t>(w * h));
+                    if (!prefer_hd_face && target_px <= 11) {
+                        for (int k = 0; k < w * h; ++k) {
+                            int v = static_cast<int>(raw_bmp[k]) * 3 / 2;
+                            cg.bmp[k] = static_cast<uint8_t>(std::min(255, v));
+                        }
+                    } else {
+                        std::memcpy(cg.bmp.data(), raw_bmp, static_cast<size_t>(w * h));
+                    }
+                }
+                if (raw_bmp) stbtt_FreeBitmap(raw_bmp, nullptr);
+
+                auto [ins_it, _] = sized_cache.emplace(key, std::move(cg));
+                return &ins_it->second;
+            }
+            return nullptr;
+        };
+
+        if (prefer_hd_face) {
+            if (const auto* g = try_list(hd_faces, active_hd_idx, pixel_faces.empty())) return g;
+            if (const auto* g = try_list(pixel_faces, active_pixel_idx, true)) return g;
+        } else {
+            if (const auto* g = try_list(pixel_faces, active_pixel_idx, hd_faces.empty())) return g;
+            if (const auto* g = try_list(hd_faces, active_hd_idx, true)) return g;
+        }
+
+        CachedGlyph empty{};
+        sized_cache.emplace(key, std::move(empty));
+        return nullptr;
+    }
 };
 
 static StbFontEngine g_ft;
@@ -1353,6 +1440,9 @@ bool decode_gif(const uint8_t* data, size_t size, ImageData& img_out, PaletteDat
     img_out.width = width;
     img_out.height = height;
     img_out.is_paletted = true;
+    img_out.source_gif_hash = loc::fnv1a_64(data, size);
+    img_out.zh_indices.clear();
+    img_out.zh_indices_gen = 0;
     img_out.indices.assign(width * height, 0);
 
     while (pos < size) {
@@ -5347,8 +5437,8 @@ struct UiInputManager {
             discover_and_load_translation();
             g_loc.set_lang_mode(lang_mode);
             save_config();
-            if (g_loc.translated_count() > 0) {
-                show_toast("语言: 简体中文 (已加载 " + std::to_string(g_loc.translated_count()) + " 条, 静态菜单重启生效)", 140);
+            if (g_loc.has_any_translations()) {
+                show_toast("语言: 简体中文 (已加载 " + std::to_string(g_loc.total_translated_count()) + " 条, 静态菜单重启生效)", 140);
             } else {
                 std::string fname = is_lon_game ? "lon_zh.json" : "pon_zh.json";
                 show_toast("汉化补丁: 未找到有效译文 (assets/translations/" + fname + ")", 140);
@@ -6528,8 +6618,8 @@ struct UiInputManager {
                     if (lang_mode == loc::LangMode::Orig) {
                         lstr = tr("< 日文原版 (JP) >", "< 日本語 (JP) >", "< Japanese (JP) >");
                         lcol = 0xFF98A8C0u;
-                    } else if (g_loc.has_loaded_pack() && g_loc.translated_count() > 0) {
-                        lstr = tr("< 简体中文 (", "< 中国語 (", "< Chinese (") + std::to_string(g_loc.translated_count()) + tr("条) >", "件) >", ") >");
+                    } else if (g_loc.has_loaded_pack() && g_loc.has_any_translations()) {
+                        lstr = tr("< 简体中文 (", "< 中国語 (", "< Chinese (") + std::to_string(g_loc.total_translated_count()) + tr("条) >", "件) >", ") >");
                         lcol = 0xFF88FFAAu;
                     } else {
                         lstr = tr("< 简体中文 (未放字表) >", "< 日本語 (翻訳なし) >", "< No ZH Pack >");
@@ -6928,6 +7018,286 @@ static void blit_rect_surface(const SurfaceTarget& dst, bool fill,
     }
 }
 
+static void render_sized_glyph_clipped(uint32_t* buf, int bw, int /*bh*/,
+                                       int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+                                       const StbFontEngine::CachedGlyph& gl, int gx, int gy,
+                                       uint32_t color, bool is_pm, int hd_scale,
+                                       uint8_t* dirty_rows_240 = nullptr, bool* any_dirty_out = nullptr) {
+    if (!buf || gl.bmp.empty() || gl.rows <= 0 || gl.width <= 0) return;
+    uint32_t a_col = (color >> 24) & 0xFFu;
+    if (a_col == 0) a_col = 255u;
+    uint8_t sr = static_cast<uint8_t>((color >> 16) & 0xFFu);
+    uint8_t sg = static_cast<uint8_t>((color >> 8) & 0xFFu);
+    uint8_t sb = static_cast<uint8_t>(color & 0xFFu);
+
+    for (int ry = 0; ry < gl.rows; ++ry) {
+        int dy = gy + ry;
+        if (dy < clip_y0 || dy >= clip_y1) continue;
+        bool row_wrote = false;
+        for (int rx = 0; rx < gl.width; ++rx) {
+            int dx = gx + rx;
+            if (dx < clip_x0 || dx >= clip_x1) continue;
+            uint8_t raw_a = gl.bmp[static_cast<size_t>(ry) * static_cast<size_t>(gl.width) + static_cast<size_t>(rx)];
+            uint32_t ga = (static_cast<uint32_t>(raw_a) * a_col) / 255u;
+            if (is_pm) {
+                if (ga == 0) continue;
+                blend_pm_over(buf[dy * bw + dx], sr, sg, sb, ga);
+                row_wrote = true;
+            } else {
+                if (ga <= 24u) continue;
+                row_wrote = true;
+                if (ga >= 255u) {
+                    buf[dy * bw + dx] = 0xFF000000u | (static_cast<uint32_t>(sr) << 16) |
+                                        (static_cast<uint32_t>(sg) << 8) | static_cast<uint32_t>(sb);
+                } else {
+                    uint32_t dst = buf[dy * bw + dx];
+                    uint32_t dr = (dst >> 16) & 0xFFu;
+                    uint32_t dg = (dst >> 8) & 0xFFu;
+                    uint32_t db = dst & 0xFFu;
+                    uint32_t nr = (static_cast<uint32_t>(sr) * ga + dr * (255u - ga)) / 255u;
+                    uint32_t ng = (static_cast<uint32_t>(sg) * ga + dg * (255u - ga)) / 255u;
+                    uint32_t nb = (static_cast<uint32_t>(sb) * ga + db * (255u - ga)) / 255u;
+                    buf[dy * bw + dx] = 0xFF000000u | (nr << 16) | (ng << 8) | nb;
+                }
+            }
+        }
+        if (row_wrote && dirty_rows_240 && hd_scale >= 2) {
+            int ly = dy / hd_scale;
+            if (ly >= 0 && ly < 240) {
+                dirty_rows_240[ly] = 1;
+                if (any_dirty_out) *any_dirty_out = true;
+            }
+        }
+    }
+}
+
+static void render_image_overlay_text_layer(uint32_t* buf, int bw, int bh, int scale,
+                                            bool is_pm, bool prefer_hd,
+                                            int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+                                            int box_x, int box_y, int box_w, int box_h,
+                                            const loc::ImageTextRegion& reg, double eff_font_px,
+                                            uint32_t fg_col, bool has_outline, uint32_t outline_col,
+                                            bool has_shadow, uint32_t shadow_col,
+                                            uint8_t* dirty_rows_240 = nullptr, bool* any_dirty_out = nullptr) {
+    if (!buf || bw <= 0 || bh <= 0 || reg.text.empty()) return;
+    int cx0 = std::max(0, clip_x0 * scale);
+    int cy0 = std::max(0, clip_y0 * scale);
+    int cx1 = std::min(bw, clip_x1 * scale);
+    int cy1 = std::min(bh, clip_y1 * scale);
+    if (cx0 >= cx1 || cy0 >= cy1) return;
+
+    const int sbx = box_x * scale;
+    const int sby = box_y * scale;
+    const int sbw = box_w * scale;
+    const int sbh = box_h * scale;
+
+    std::vector<std::vector<uint32_t>> lines;
+    {
+        size_t pos = 0;
+        while (pos <= reg.text.size()) {
+            size_t nl = reg.text.find('\n', pos);
+            std::string part = (nl == std::string::npos) ? reg.text.substr(pos) : reg.text.substr(pos, nl - pos);
+            lines.push_back(utf8_to_codepoints(part));
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+    if (lines.empty()) return;
+
+    int outline_r = 0;
+    if (has_outline && reg.outline_px > 0) {
+        outline_r = (scale <= 1) ? reg.outline_px : std::max(1, static_cast<int>(std::lround(reg.outline_px * scale * 0.7)));
+    }
+    const int pad_x = outline_r * 2;
+    const int avail_w = std::max(1, sbw - pad_x);
+    int glyph_px = std::clamp(static_cast<int>(std::lround(eff_font_px * scale)), 6, 96);
+
+    struct LineLayout {
+        std::vector<const StbFontEngine::CachedGlyph*> glyphs;
+        std::vector<int> rel_x;
+        int min_x = 0;
+        int max_x = 0;
+        int min_y = 0;
+        int max_y = 0;
+    };
+
+    auto measure_lines = [&](int px) -> std::pair<std::vector<LineLayout>, std::pair<int, int>> {
+        std::vector<LineLayout> out;
+        out.reserve(lines.size());
+        int max_w = 0;
+        int total_h = 0;
+        int gap = std::max(scale, reg.line_gap * scale + scale);
+        for (size_t li = 0; li < lines.size(); ++li) {
+            LineLayout ll{};
+            int pen = 0;
+            bool any_ink = false;
+            for (uint32_t cp : lines[li]) {
+                const auto* gl = g_ft.get_sized_glyph(cp, px, prefer_hd);
+                ll.glyphs.push_back(gl);
+                ll.rel_x.push_back(pen);
+                if (gl) {
+                    if (gl->width > 0 && gl->rows > 0) {
+                        int x0 = pen + gl->xoff;
+                        int x1 = x0 + gl->width;
+                        int y0 = gl->yoff;
+                        int y1 = y0 + gl->rows;
+                        if (!any_ink) {
+                            ll.min_x = x0; ll.max_x = x1;
+                            ll.min_y = y0; ll.max_y = y1;
+                            any_ink = true;
+                        } else {
+                            ll.min_x = std::min(ll.min_x, x0);
+                            ll.max_x = std::max(ll.max_x, x1);
+                            ll.min_y = std::min(ll.min_y, y0);
+                            ll.max_y = std::max(ll.max_y, y1);
+                        }
+                    }
+                    pen += gl->adv_x;
+                } else {
+                    pen += std::max(1, px / 2);
+                }
+            }
+            if (!any_ink) {
+                ll.min_x = 0; ll.max_x = pen;
+                ll.min_y = -px; ll.max_y = 0;
+            }
+            int lw = ll.max_x - ll.min_x;
+            int lh = ll.max_y - ll.min_y;
+            max_w = std::max(max_w, lw);
+            total_h += lh;
+            if (li > 0) total_h += gap;
+            out.push_back(std::move(ll));
+        }
+        return {std::move(out), {max_w, total_h}};
+    };
+
+    auto [layouts, dims] = measure_lines(glyph_px);
+    int min_px = (scale <= 1) ? 6 : std::max(8, 6 * scale);
+    while (glyph_px > min_px && (dims.first > avail_w || dims.second > std::max(1, sbh - outline_r))) {
+        int step = (scale >= 2) ? std::max(1, scale / 2) : 1;
+        glyph_px = std::max(min_px, glyph_px - step);
+        auto res = measure_lines(glyph_px);
+        layouts = std::move(res.first);
+        dims = res.second;
+    }
+
+    int gap = std::max(scale, reg.line_gap * scale + scale);
+    int cur_top = sby + (sbh - dims.second) / 2;
+
+    auto draw_pass = [&](int off_x, int off_y, uint32_t col) {
+        int y_top = cur_top;
+        for (size_t li = 0; li < layouts.size(); ++li) {
+            const auto& ll = layouts[li];
+            int lw = ll.max_x - ll.min_x;
+            int lh = ll.max_y - ll.min_y;
+            int base_x = sbx + (sbw - lw) / 2 - ll.min_x + off_x;
+            int base_y = y_top - ll.min_y + off_y;
+            for (size_t gi = 0; gi < ll.glyphs.size(); ++gi) {
+                const auto* gl = ll.glyphs[gi];
+                if (!gl || gl->bmp.empty()) continue;
+                render_sized_glyph_clipped(buf, bw, bh, cx0, cy0, cx1, cy1,
+                                           *gl, base_x + ll.rel_x[gi] + gl->xoff, base_y + gl->yoff,
+                                           col, is_pm, (scale >= 2) ? scale : 0,
+                                           dirty_rows_240, any_dirty_out);
+            }
+            y_top += lh + gap;
+        }
+    };
+
+    if (has_shadow) {
+        draw_pass(reg.shadow_dx * scale, reg.shadow_dy * scale, shadow_col);
+    }
+    if (outline_r > 0) {
+        for (int oy = -outline_r; oy <= outline_r; ++oy) {
+            for (int ox = -outline_r; ox <= outline_r; ++ox) {
+                if (ox == 0 && oy == 0) continue;
+                if (scale <= 1 && outline_r == 1 && (std::abs(ox) + std::abs(oy) > 1)) continue;
+                if (outline_r >= 2 && (ox * ox + oy * oy > outline_r * outline_r + 1)) continue;
+                draw_pass(ox, oy, outline_col);
+            }
+        }
+    }
+    draw_pass(0, 0, fg_col);
+}
+
+static bool overlay_region_glyphs_available(const loc::ImageTextRegion& reg, bool prefer_hd) {
+    if (reg.text.empty()) return true;
+    int probe_px = std::clamp(static_cast<int>(std::lround(reg.font_px * (prefer_hd ? 2.0 : 1.0))), 6, 96);
+    auto cps = utf8_to_codepoints(reg.text);
+    for (uint32_t cp : cps) {
+        if (cp <= 0x20u) continue;
+        const auto* gl = g_ft.get_sized_glyph(cp, probe_px, prefer_hd);
+        if (!gl || gl->bmp.empty()) return false;
+    }
+    return true;
+}
+
+static void blit_image_text_overlays(DojaRuntime& rt, const SurfaceTarget& dst,
+                                     const loc::ImageOverlay& ov, const PaletteData* pal,
+                                     int base_dx, int base_dy,
+                                     int sx, int sy, int sw, int sh, int dw, int dh, int flip_mode) {
+    if (flip_mode != 0 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    const int clip_x0 = std::max(0, base_dx);
+    const int clip_y0 = std::max(0, base_dy);
+    const int clip_x1 = std::min(dst.w, base_dx + dw);
+    const int clip_y1 = std::min(dst.h, base_dy + dh);
+    if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) return;
+
+    auto resolve_color = [&](int pal_idx, uint32_t fallback_rgb) -> uint32_t {
+        if (pal_idx >= 0 && pal && pal_idx < pal->count) {
+            return pal->entries[pal_idx] | 0xFF000000u;
+        }
+        return fallback_rgb | 0xFF000000u;
+    };
+
+    const bool bake_1x = rt.should_bake_1x_text_into_gfx();
+    const bool prefer_hd_active = (dst.hd_text && dst.hd_scale >= 2 && g_ui.hd_font_mode);
+    const double scale_y = static_cast<double>(dh) / static_cast<double>(sh);
+
+    for (const auto& reg : ov.regions) {
+        if (reg.text.empty() || reg.w <= 0 || reg.h <= 0) continue;
+        if (!overlay_region_glyphs_available(reg, prefer_hd_active)) continue;
+        const int ix0 = std::max(sx, reg.x);
+        const int iy0 = std::max(sy, reg.y);
+        const int ix1 = std::min(sx + sw, reg.x + reg.w);
+        const int iy1 = std::min(sy + sh, reg.y + reg.h);
+        if (ix1 <= ix0 || iy1 <= iy0) continue;
+
+        int tx = base_dx + ((sw == dw) ? (reg.x - sx) : static_cast<int>(std::lround((reg.x - sx) * static_cast<double>(dw) / sw)));
+        int ty = base_dy + ((sh == dh) ? (reg.y - sy) : static_cast<int>(std::lround((reg.y - sy) * scale_y)));
+        int tw = (sw == dw) ? reg.w : std::max(1, static_cast<int>(std::lround(reg.w * static_cast<double>(dw) / sw)));
+        int th = (sh == dh) ? reg.h : std::max(1, static_cast<int>(std::lround(reg.h * scale_y)));
+        double eff_font_px = reg.font_px * scale_y;
+
+        uint32_t fg_col = resolve_color(reg.fg_index, reg.fg_rgb);
+        bool has_outline = (reg.outline_px > 0) && (reg.outline_index >= 0 || reg.has_outline_rgb);
+        uint32_t outline_col = has_outline ? resolve_color(reg.outline_index, reg.outline_rgb) : 0u;
+        bool has_shadow = (reg.shadow_index >= 0 || reg.has_shadow_rgb);
+        uint32_t shadow_col = has_shadow ? resolve_color(reg.shadow_index, reg.shadow_rgb) : 0u;
+
+        if (dst.pix_text) {
+            render_image_overlay_text_layer(dst.pix_text, dst.w, dst.h, 1, true, false,
+                                            clip_x0, clip_y0, clip_x1, clip_y1,
+                                            tx, ty, tw, th, reg, eff_font_px,
+                                            fg_col, has_outline, outline_col, has_shadow, shadow_col);
+        }
+        if (dst.hd_text && dst.hd_scale >= 2) {
+            int S = dst.hd_scale;
+            render_image_overlay_text_layer(dst.hd_text, dst.w * S, dst.h * S, S, true, true,
+                                            clip_x0, clip_y0, clip_x1, clip_y1,
+                                            tx, ty, tw, th, reg, eff_font_px,
+                                            fg_col, has_outline, outline_col, has_shadow, shadow_col,
+                                            dst.hd_dirty_rows, dst.hd_any_dirty);
+        }
+        if (bake_1x && dst.gfx) {
+            render_image_overlay_text_layer(dst.gfx, dst.w, dst.h, 1, false, false,
+                                            clip_x0, clip_y0, clip_x1, clip_y1,
+                                            tx, ty, tw, th, reg, eff_font_px,
+                                            fg_col, has_outline, outline_col, has_shadow, shadow_col);
+        }
+    }
+}
+
 static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
                                Ref img_ref, int base_dx, int base_dy,
                                int sx, int sy, int sw, int sh, int dw, int dh, int flip_mode) {
@@ -6965,6 +7335,31 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
         pal = rt.get(img.palette_ref).pal.get();
     }
 
+    const loc::ImageOverlay* img_ov = nullptr;
+    const uint8_t* active_indices = img.is_paletted ? img.indices.data() : nullptr;
+    if (flip_mode == 0 && img.is_paletted && img.source_gif_hash != 0 && g_loc.is_enabled()) {
+        img_ov = g_loc.find_image_overlay(img.source_gif_hash);
+        if (img_ov) {
+            const bool prefer_hd_active = (dst.hd_text && dst.hd_scale >= 2 && g_ui.hd_font_mode);
+            const uint64_t cur_gen = (g_loc.overlay_generation() * 0x9E3779B97F4A7C15ULL) ^
+                                     (g_ft.font_gen * 0xBF58476D1CE4E5B9ULL) ^
+                                     (prefer_hd_active ? 1ULL : 2ULL);
+            if (img.zh_indices_gen != cur_gen || img.zh_indices.size() != img.indices.size()) {
+                std::vector<uint8_t> enabled_regions(img_ov->regions.size(), 1u);
+                for (size_t ri = 0; ri < img_ov->regions.size(); ++ri) {
+                    if (!overlay_region_glyphs_available(img_ov->regions[ri], prefer_hd_active)) {
+                        enabled_regions[ri] = 0u;
+                    }
+                }
+                loc::apply_image_erase_rects(*img_ov, img.width, img.height, img.indices, img.zh_indices, &enabled_regions);
+                img.zh_indices_gen = cur_gen;
+            }
+            if (img.zh_indices.size() == img.indices.size()) {
+                active_indices = img.zh_indices.data();
+            }
+        }
+    }
+
     const bool flip_h = (flip_mode == 1 || flip_mode == 3);
     const bool flip_v = (flip_mode == 2 || flip_mode == 3);
     const int S = dst.hd_scale;
@@ -6991,7 +7386,7 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
                 const int out_y = base_dy + py;
                 const int src_y = sy + (flip_v ? (sh - 1 - py) : py);
                 if (src_y < 0 || src_y >= img.height) continue;
-                const uint8_t* src_row = img.indices.data() + static_cast<size_t>(src_y) * img.width;
+                const uint8_t* src_row = active_indices + static_cast<size_t>(src_y) * img.width;
                 uint32_t* dst_gfx_row = dst.gfx + static_cast<size_t>(out_y) * dst.w;
                 uint32_t* dst_pix_row = dst.pix_text ? (dst.pix_text + static_cast<size_t>(out_y) * dst.w) : nullptr;
                 const bool row_hd_clear = hd_clear_needed && (!dst.hd_dirty_rows || (out_y < 240 && dst.hd_dirty_rows[out_y]));
@@ -7006,6 +7401,9 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
                     if (dst_pix_row) dst_pix_row[out_x] = 0u;
                     if (row_hd_clear) clear_hd_block(dst.hd_text, dst.w, dst.h, S, out_x, out_y);
                 }
+            }
+            if (img_ov) {
+                blit_image_text_overlays(rt, dst, *img_ov, pal, base_dx, base_dy, sx, sy, sw, sh, dw, dh, flip_mode);
             }
             return;
         } else {
@@ -7056,7 +7454,7 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
             bool is_trans = false;
             uint32_t opaque_col = 0xFF000000u;
             if (img.is_paletted) {
-                uint8_t idx = img.indices[static_cast<size_t>(src_y) * img.width + src_x];
+                uint8_t idx = active_indices[static_cast<size_t>(src_y) * img.width + src_x];
                 if (img.transparent_enabled && idx == img.transparent_index) {
                     is_trans = true;
                 } else {
@@ -7118,6 +7516,9 @@ static void blit_image_surface(DojaRuntime& rt, const SurfaceTarget& dst,
                 }
             }
         }
+    }
+    if (img_ov) {
+        blit_image_text_overlays(rt, dst, *img_ov, pal, base_dx, base_dy, sx, sy, sw, sh, dw, dh, flip_mode);
     }
 }
 
@@ -9409,8 +9810,12 @@ void DojaRuntime::draw_image_internal(HeapObject& gfx, Ref img_ref, int dx, int 
     bool src_has_text = false;
     {
         HeapObject& s_obj = get(img_ref);
-        if (s_obj.img && !s_obj.img->is_paletted) {
-            src_has_text = !s_obj.img->pix_text.empty() || !s_obj.img->hd_text.empty();
+        if (s_obj.img) {
+            if (!s_obj.img->is_paletted) {
+                src_has_text = !s_obj.img->pix_text.empty() || !s_obj.img->hd_text.empty();
+            } else if (s_obj.img->source_gif_hash != 0 && g_loc.is_enabled()) {
+                src_has_text = (g_loc.find_image_overlay(s_obj.img->source_gif_hash) != nullptr);
+            }
         }
     }
 

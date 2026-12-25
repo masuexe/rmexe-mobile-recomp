@@ -70073,5 +70073,153 @@
         ""
       ]
     }
-  }
+  },
+  "image_overlays": [
+    {
+      "id": "sp:2[1]",
+      "gif_fnv1a": "0x876be676b88d8b97",
+      "width": 204,
+      "height": 192,
+      "regions": [
+        {
+          "name": "program_advance",
+          "erase": {
+            "x": 0,
+            "y": 176,
+            "w": 96,
+            "h": 16,
+            "fill_index": 31
+          },
+          "text": "程序强化",
+          "x": 0,
+          "y": 176,
+          "w": 96,
+          "h": 16,
+          "font_px": 13.0,
+          "fg_index": 16,
+          "fg_rgb": "#f0f8f8",
+          "outline_index": 29,
+          "outline_rgb": "#282828",
+          "outline_px": 1,
+          "shadow_index": 29,
+          "shadow_rgb": "#282828",
+          "shadow_dx": 1,
+          "shadow_dy": 1
+        }
+      ]
+    },
+    {
+      "id": "sp:2[2]",
+      "gif_fnv1a": "0x16a6dab49c863828",
+      "width": 193,
+      "height": 182,
+      "regions": [
+        {
+          "name": "regular_hint",
+          "erase": {
+            "x": 1,
+            "y": 64,
+            "w": 43,
+            "h": 15,
+            "fill_index": 20
+          },
+          "text": "#:常规\n指定",
+          "x": 1,
+          "y": 64,
+          "w": 43,
+          "h": 15,
+          "font_px": 7.5,
+          "fg_index": 23,
+          "fg_rgb": "#f0f7f7",
+          "line_gap": 0
+        },
+        {
+          "name": "folder_1_title",
+          "erase": {
+            "x": 104,
+            "y": 73,
+            "w": 49,
+            "h": 10,
+            "fill_index": 20
+          },
+          "text": "文件夹1",
+          "x": 103,
+          "y": 72,
+          "w": 52,
+          "h": 11,
+          "font_px": 9.5,
+          "fg_index": 23,
+          "fg_rgb": "#f0f7f7",
+          "shadow_index": 18,
+          "shadow_rgb": "#206f88",
+          "shadow_dx": 1,
+          "shadow_dy": 1
+        },
+        {
+          "name": "tab_folder",
+          "erase": {
+            "x": 116,
+            "y": 117,
+            "w": 27,
+            "h": 8,
+            "fill_index": 42
+          },
+          "text": "文件夹",
+          "x": 116,
+          "y": 116,
+          "w": 27,
+          "h": 10,
+          "font_px": 8.0,
+          "fg_index": 61,
+          "fg_rgb": "#ffffff",
+          "outline_index": 10,
+          "outline_rgb": "#000001",
+          "outline_px": 1
+        },
+        {
+          "name": "tab_pack",
+          "erase": {
+            "x": 145,
+            "y": 117,
+            "w": 24,
+            "h": 8,
+            "fill_index": 42
+          },
+          "text": "背包",
+          "x": 145,
+          "y": 116,
+          "w": 24,
+          "h": 10,
+          "font_px": 8.0,
+          "fg_index": 61,
+          "fg_rgb": "#ffffff",
+          "outline_index": 10,
+          "outline_rgb": "#000001",
+          "outline_px": 1
+        },
+        {
+          "name": "count_unit",
+          "erase": {
+            "x": 95,
+            "y": 63,
+            "w": 6,
+            "h": 8,
+            "fill_index": 63
+          },
+          "text": "个",
+          "x": 95,
+          "y": 63,
+          "w": 6,
+          "h": 8,
+          "font_px": 7.5,
+          "fg_index": 23,
+          "fg_rgb": "#f0f7f7",
+          "shadow_index": 18,
+          "shadow_rgb": "#206f88",
+          "shadow_dx": 1,
+          "shadow_dy": 1
+        }
+      ]
+    }
+  ]
 }

@@ -152,6 +152,28 @@ int main() {
       "jp": ["ロックバスターの攻撃力", "強化モード。（ランキング戦で", "は自動的にOFFになります。）"],
       "zh": ["洛克炮攻击力强化模式。", "（在排名战中会自动OFF。）", ""]
     }
+  ],
+  "image_overlays": [
+    {
+      "id": "sp:2[2]",
+      "gif_fnv1a": "0xbbef154f5348c62d",
+      "width": 16,
+      "height": 16,
+      "regions": [
+        {
+          "name": "tab_folder",
+          "erase": { "x": 2, "y": 4, "w": 6, "h": 4, "fill_index": 29 },
+          "text": "文件夹",
+          "x": 2, "y": 3, "w": 6, "h": 6,
+          "font_px": 8.5,
+          "fg_index": 83,
+          "fg_rgb": "#ffffff",
+          "outline_index": 90,
+          "outline_rgb": "#000000",
+          "outline_px": 1
+        }
+      ]
+    }
   ]
 })";
 
@@ -257,6 +279,40 @@ int main() {
         check(decoded.find("艾特区域") != std::string::npos, "modified CRLF stream translates known lines");
         check(decoded.find("新エリア") != std::string::npos, "modified CRLF stream preserves unknown lines");
     }
+
+    // 6. Image text overlays & non-destructive erase-rect indexing
+    check(mgr.image_overlay_count() == 1, "image_overlays array parsed");
+    check(mgr.image_overlay_region_count() == 1, "image_overlay_region_count reports 1 region");
+    check(mgr.has_any_translations() && mgr.total_translated_count() == mgr.translated_count() + 1,
+          "has_any_translations and total_translated_count include image overlay regions");
+    const auto* img_ov = mgr.find_image_overlay(0xbbef154f5348c62dULL);
+    check(img_ov != nullptr, "image overlay found by GIF FNV-1a hash");
+    check(mgr.find_image_overlay(0x1111222233334444ULL) == nullptr, "unknown GIF hash returns nullptr");
+    if (img_ov) {
+        check(img_ov->regions.size() == 1, "image overlay contains 1 region");
+        const auto& reg = img_ov->regions[0];
+        check(reg.text == "文件夹", "image overlay region text preserved");
+        check(reg.fill_index == 29 && reg.fg_index == 83 && reg.outline_index == 90 && reg.outline_px == 1,
+              "image overlay palette indices and outline parsed");
+        std::vector<uint8_t> src_idx(16 * 16, 7u);
+        std::vector<uint8_t> erased_idx;
+        loc::apply_image_erase_rects(*img_ov, 16, 16, src_idx, erased_idx);
+        check(erased_idx.size() == src_idx.size(), "erase rects preserve pixel buffer size");
+        check(erased_idx[4 * 16 + 2] == 29u && erased_idx[7 * 16 + 7] == 29u,
+              "pixels inside erase rect filled with fill_index");
+        check(erased_idx[3 * 16 + 2] == 7u && erased_idx[4 * 16 + 1] == 7u && erased_idx[8 * 16 + 7] == 7u,
+              "pixels outside erase rect remain untouched");
+
+        std::vector<uint8_t> disabled_mask = {0u};
+        std::vector<uint8_t> kept_idx;
+        loc::apply_image_erase_rects(*img_ov, 16, 16, src_idx, kept_idx, &disabled_mask);
+        check(kept_idx == src_idx, "disabled region mask preserves original pixels");
+    }
+
+    const uint64_t gen_before_unload = mgr.overlay_generation();
+    mgr.unload();
+    check(mgr.image_overlay_count() == 0 && mgr.overlay_generation() > gen_before_unload,
+          "unload clears image overlays and increments overlay generation");
 
     fs::remove(tmp_path, ec);
     if (g_failures > 0) {
